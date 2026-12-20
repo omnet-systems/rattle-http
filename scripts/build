@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p build
+case "${1:-rustc}" in
+  native) scripts/native-build src/main.rt build/server ;;
+  rustc)
+    tail -n +2 src/main.rt > build/main.rs
+    cp src/http.rt build/http.rs
+    rustc --edition 2021 --test build/main.rs -o build/unit
+    build/unit
+    rustc --edition 2021 build/main.rs -o build/server ;;
+  *) echo 'usage: scripts/build [rustc|native]' >&2; exit 2 ;;
+esac

@@ -1,0 +1,150 @@
+#![dialect(Rust)]
+
+//! A small HTTP/1.1 backend framework that listens on loopback only, and an
+//! example service built with it.
+//!
+//! Framework API:
+//! - `Server::bind_loopback(port, limits)` binds 127.0.0.1:`port` (0 picks a free port).
+//! - `Server::serve(handler)` accepts connections one at a time and calls
+//!   `handler: fn(&Request) -> Response` for each well-formed request.
+//! - `Request` has `method`, `path`, `query`, `headers` and `body`, with `header(name)`
+//!   and `body_text()`.
+//! - `Response::{text, json, error, empty}` build replies, and `with_header` adds one.
+//! - `json_string` escapes text for a JSON string literal.
+//!
+//! Each connection carries one request, and is closed after the response.
+//!
+//! Example routes:
+//! - `GET /health`   -> `{"status":"ok"}`
+//! - `GET /`         -> a short text index
+//! - `GET /echo?q`   -> `{"query":"q"}`
+//! - `POST /echo`    -> `{"length":N,"content_type":...,"body":"..."}` (UTF-8 bodies only)
+//!
+//! Usage: `main [PORT]`, where PORT defaults to 8080.
+
+mod http;
+use http::*;
+use std::io::Write;
+
+fn route(request: &Request) -> Response {
+    match request.path.as_str() {
+        "/" => match request.method {
+            Method::Get | Method::Head => Response::text(
+                200,
+                "rattle-http example\nGET /health\nGET /echo?query\nPOST /echo\n",
+            ),
+            _ => method_not_allowed("GET, HEAD"),
+        },
+        "/health" => match request.method {
+            Method::Get | Method::Head => Response::json(200, "{\"status\":\"ok\"}"),
+            _ => method_not_allowed("GET, HEAD"),
+        },
+        "/echo" => match request.method {
+            Method::Get | Method::Head => echo_query(request),
+            Method::Post => echo(request),
+            _ => method_not_allowed("GET, HEAD, POST"),
+        },
+        _ => Response::error(404, "no such route"),
+    }
+}
+
+fn method_not_allowed(allow: &str) -> Response {
+    Response::error(405, "method not allowed for this route").with_header("Allow", allow)
+}
+
+fn echo(request: &Request) -> Response {
+    let text = match request.body_text() {
+        Some(text) => text,
+        None => return Response::error(415, "body must be UTF-8 text"),
+    };
+    let mut json = String::from("{\"length\":");
+    json.push_str(&request.body.len().to_string());
+    json.push_str(",\"content_type\":");
+    match request.header("content-type") {
+        Some(kind) => json.push_str(&json_string(kind)),
+        None => json.push_str("null"),
+    }
+    json.push_str(",\"body\":");
+    json.push_str(&json_string(text));
+    json.push('}');
+    Response::json(200, &json)
+}
+
+/// `GET /echo?anything` returns the raw query text.
+fn echo_query(request: &Request) -> Response {
+    let mut json = String::from("{\"query\":");
+    json.push_str(&json_string(&request.query));
+    json.push('}');
+    Response::json(200, &json)
+}
+
+fn port_from_args() -> Result<u16, String> {
+    let mut args = std::env::args();
+    let _program = args.next();
+    let port = match args.next() {
+        None => return Ok(8080),
+        Some(text) => match text.parse::<u16>() {
+            Ok(port) => port,
+            Err(_) => return Err(format!("not a port number: {}", text)),
+        },
+    };
+    if args.next().is_some() {
+        return Err(String::from("usage: main [PORT]"));
+    }
+    Ok(port)
+}
+
+fn main() {
+    let port = match port_from_args() {
+        Ok(port) => port,
+        Err(message) => {
+            eprintln!("{}", message);
+            std::process::exit(2);
+        }
+    };
+    let server = match Server::bind_loopback(port, Limits::default_limits()) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("cannot bind 127.0.0.1:{}: {}", port, error);
+            std::process::exit(1);
+        }
+    };
+    match server.local_addr() {
+        Ok(address) => println!("listening on http://{}", address),
+        Err(_) => println!("listening on 127.0.0.1:{}", port),
+    }
+    let _ = std::io::stdout().flush();
+    server.serve(route);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes() {
+        let request = Request {
+            method: Method::Post,
+            path: String::from("/echo"),
+            query: String::new(),
+            headers: Vec::new(),
+            body: b"hi".to_vec(),
+        };
+        let response = route(&request);
+        assert!(response.status == 200);
+        assert!(response.body == b"{\"length\":2,\"content_type\":null,\"body\":\"hi\"}".to_vec());
+        let mut missing = request;
+        missing.path = String::from("/nope");
+        assert!(route(&missing).status == 404);
+        missing.path = String::from("/health");
+        assert!(route(&missing).status == 405);
+        missing.method = Method::Get;
+        missing.path = String::from("/echo");
+        missing.query = String::from("a=1");
+        assert!(route(&missing).body == b"{\"query\":\"a=1\"}".to_vec());
+    }
+}
