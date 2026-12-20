@@ -27,7 +27,7 @@ curl -H 'Content-Type: text/plain' --data 'hello' http://127.0.0.1:8080/echo
 {"length":5,"content_type":"text/plain","body":"hello"}
 ```
 
-The compatibility build copies the sources into `build/` and strips the dialect attribute before invoking rustc. The local checks use that path for seven unit tests and ten real socket requests. It does not invoke Rattle or check proofs.
+The compatibility build copies the sources into `build/` and strips the dialect attribute before invoking rustc. The local checks use that path for seven unit tests and sixteen real socket requests, including a 100 Continue exchange and a delimiter across read boundaries. It does not invoke Rattle or check proofs.
 
 ## Native Rattle build
 

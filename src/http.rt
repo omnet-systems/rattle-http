@@ -434,13 +434,16 @@ fn parse_head(bytes: &[u8], limits: &Limits) -> Result<Head, ParseError> {
 fn read_request(stream: &mut TcpStream, limits: &Limits) -> Result<Request, ParseError> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 1024];
+    let mut scan = 0usize;
     let end = loop {
-        if let Some(end) = head_end(&buffer) {
-            break end;
+        if let Some(end) = head_end(&buffer[scan..]) {
+            break scan + end;
         }
         if buffer.len() >= limits.max_head {
             return Err(ParseError::HeadTooLarge);
         }
+        // Only the final three bytes can start a delimiter split across reads.
+        scan = buffer.len().saturating_sub(3);
         let room = limits.max_head - buffer.len();
         let want = if room < chunk.len() {
             room
