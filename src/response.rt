@@ -127,6 +127,7 @@ impl Response {
     }
 
     /// Appends the bytes on the wire to `out`.
+    #[never_panics]
     pub fn encode_into(&self, out: &mut Vec<u8>, frame: &Frame<'_>) {
         // A handler can't send an interim or a made-up status.
         let status = if self.status < 200 || self.status > 599 {
@@ -135,7 +136,7 @@ impl Response {
             self.status
         };
         let reason = reason(status);
-        out.reserve(320 + reason.len() + self.body.len() + 64 * self.headers.len());
+        out.reserve(512 + self.body.len());
         out.extend_from_slice(b"HTTP/1.1 ");
         // Three digits, since 200 <= status <= 599.
         out.push(b'0' + (status / 100) as u8);
@@ -239,6 +240,7 @@ pub struct Frame<'a> {
     pub request_id: u64,
 }
 
+#[never_panics]
 fn push_header(out: &mut Vec<u8>, name: &str, value: &str) {
     out.extend_from_slice(name.as_bytes());
     out.extend_from_slice(b": ");
@@ -248,11 +250,13 @@ fn push_header(out: &mut Vec<u8>, name: &str, value: &str) {
 
 /// Appends `value` in decimal. A u64 has at most 20 digits; they come out
 /// lowest first, into the end of a buffer.
+#[never_panics]
 pub fn push_decimal(out: &mut Vec<u8>, value: u64) {
     let mut digits = [0u8; 20];
     let mut at = 20usize;
     let mut rest = value;
-    loop {
+    // u64::MAX has 20 digits, so `rest` reaches 0 before `at` does.
+    while at > 0 {
         at -= 1;
         digits[at] = b'0' + (rest % 10) as u8;
         rest /= 10;
@@ -275,6 +279,7 @@ const RESOURCE: u8 = 64;
 /// The bit of the default that a header `name` replaces, or 0. Only
 /// `x-frame-options` and `referrer-policy` share a length, so a length test
 /// leaves at most two comparisons.
+#[never_panics]
 fn default_header(name: &str) -> u8 {
     match name.len() {
         12 if name.eq_ignore_ascii_case("content-type") => CONTENT_TYPE,
@@ -290,6 +295,7 @@ fn default_header(name: &str) -> u8 {
 
 /// Whether only the server may set a header `name`: one of `RESERVED`,
 /// found by comparing only against names of the same length.
+#[never_panics]
 fn is_reserved(name: &str) -> bool {
     for reserved in RESERVED.iter() {
         if reserved.len() == name.len() && name.eq_ignore_ascii_case(reserved) {
@@ -299,6 +305,7 @@ fn is_reserved(name: &str) -> bool {
     false
 }
 
+#[never_panics]
 pub fn reason(status: u16) -> &'static str {
     match status {
         100 => "Continue",

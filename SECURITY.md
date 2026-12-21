@@ -18,12 +18,12 @@ Within that scope, it treats every byte a client sends as hostile.
 | Cookie theft | Cookies start `HttpOnly` and `SameSite=Strict`. |
 | Open redirects | `Response::redirect` only sends local paths. |
 | Token guessing by timing | Bearer tokens are compared without an early exit. The example service generates a 128-bit token from `/dev/urandom` unless one is given. |
-| Crashes from input | The parser is written so that no input can reach an overflow, an out-of-bounds index or an `unwrap`, though no proof covers that yet. Unit tests run 20,000 mutated requests through it, split into random pieces, and the socket tests send 300 mutated requests to the running server. |
+| Crashes from input | The request parser, the byte scans, percent decoding, path splitting, response encoding and JSON writing are proved never to panic on any input, and the whole service is proved free of undefined behavior (see the README's Proofs section). Unit tests also run 20,000 mutated requests through the parser, split into random pieces, and the socket tests send 300 mutated requests to the running server. |
 
 ## What it doesn't do
 
 - **No TLS.** Traffic on loopback is plain text.
-- **No proofs yet.** The code is built by Rattle and in its Rust dialect, which gets memory safety proofs from the compiler, but the builds so far pass `--unproved` (see the README), and nothing has functional contracts yet. The tests, 35 unit tests through Rattle's harness and 16 socket tests, are the only evidence that the parser follows RFC 9112.
+- **Safety, not correctness, is proved.** `scripts/prove` proves the service free of undefined behavior and the request path free of panics, but no contract says that the parser follows RFC 9112 or that routing is right. The tests, 45 unit tests through Rattle's harness and 16 socket tests, are the evidence for those. `scripts/build` makes an unproved build, for iterating; deploy `build/proved-server`.
 - **Constant time is not proved.** Rattle can't state timing properties yet.
 - **A panicking handler stops the server,** since a panic aborts in the dialect.
 - **Thread per connection.** At most `workers` connections are served at once. More are queued, then refused. A client that holds a connection open costs a worker until its timeout.

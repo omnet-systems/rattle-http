@@ -307,6 +307,7 @@ impl<T: Into<Value>> From<Option<T>> for Value {
 /// Appends `text` as a quoted JSON string. It escapes `<`, `>` and `&` too,
 /// so the result is safe inside an HTML `<script>`, and U+2028 and U+2029,
 /// which old JavaScript can't hold in a string.
+#[never_panics]
 pub fn write_string(out: &mut String, text: &str) {
     out.reserve(text.len() + 2);
     out.push('"');
@@ -343,7 +344,7 @@ pub fn write_string(out: &mut String, text: &str) {
             }
             _ => "",
         };
-        out.push_str(&text[run..i]);
+        push_run(out, text, run, i);
         if escape.is_empty() {
             // The rest of the control characters, and DEL.
             out.push_str("\\u00");
@@ -356,22 +357,36 @@ pub fn write_string(out: &mut String, text: &str) {
         }
         run = i;
     }
-    out.push_str(&text[run..]);
+    push_run(out, text, run, bytes.len());
     out.push('"');
 }
 
+/// Appends `text[from..to]`, a run of a string between escapes. Runs start
+/// and end on character boundaries, as `write_string` explains, so `get`
+/// always finds the run; it checks the range and the two boundaries rather
+/// than panic, which lets the prover see that nothing here can.
+#[never_panics]
+fn push_run(out: &mut String, text: &str, from: usize, to: usize) {
+    if let Some(run) = text.get(from..to) {
+        out.push_str(run);
+    }
+}
+
 /// Whether a byte of a string is copied as it is.
+#[never_panics]
 fn is_plain(byte: u8) -> bool {
     byte >= 0x20 && byte != 0x7f && byte != b'"' && byte != b'\\' && byte != b'<' && byte != b'>' && byte != b'&' && byte != 0xE2
 }
 
 /// Appends `value` in decimal, without a temporary string.
+#[never_panics]
 fn push_int(out: &mut String, value: i64) {
     let mut digits = [0u8; 20];
     let mut at = 20usize;
     // `unsigned_abs` is exact even for i64::MIN.
     let mut rest = value.unsigned_abs();
-    loop {
+    // 2^63 has 19 digits, so `rest` reaches 0 before `at` does.
+    while at > 0 {
         at -= 1;
         digits[at] = b'0' + (rest % 10) as u8;
         rest /= 10;
@@ -387,6 +402,7 @@ fn push_int(out: &mut String, value: i64) {
     }
 }
 
+#[never_panics]
 fn hex_digit(value: u32) -> char {
     let digits = b"0123456789abcdef";
     digits[(value & 0xf) as usize] as char

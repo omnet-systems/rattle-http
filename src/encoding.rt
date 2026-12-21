@@ -2,6 +2,7 @@
 //! against untrusted input.
 
 /// The value of one hex digit, if `byte` is one.
+#[never_panics]
 pub fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -16,6 +17,7 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 /// Decodes `%XX` escapes. With `plus_as_space`, `+` becomes a space, as in a
 /// form or a query. Returns `None` for a malformed escape or for bytes that
 /// aren't UTF-8.
+#[never_panics]
 pub fn percent_decode(text: &str, plus_as_space: bool) -> Option<String> {
     let bytes = text.as_bytes();
     if !bytes.iter().any(|b: &u8| *b == b'%' || (plus_as_space && *b == b'+')) {
@@ -32,7 +34,9 @@ pub fn percent_decode(text: &str, plus_as_space: bool) -> Option<String> {
             }
             let high = hex_value(bytes[i + 1])?;
             let low = hex_value(bytes[i + 2])?;
-            out.push(high * 16 + low);
+            // Both are below 16, so this is `high * 16 + low`, without
+            // arithmetic that could overflow.
+            out.push(high << 4 | low);
             i += 3;
         } else if plus_as_space && byte == b'+' {
             out.push(b' ');
@@ -95,6 +99,7 @@ pub fn parse_pairs(text: &str, limit: usize) -> Vec<(String, String)> {
 ///
 /// This is best effort: Rattle doesn't yet prove timing properties, so the
 /// compiler is trusted not to add an early exit.
+#[never_panics]
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -164,6 +169,7 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 }
 
 /// Whether `text` is an RFC 9110 token, as a method or a header name must be.
+#[never_panics]
 pub fn is_token(text: &str) -> bool {
     !text.is_empty() && all_token_bytes(text.as_bytes())
 }
@@ -194,11 +200,13 @@ static CLASSES: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+#[never_panics]
 pub fn is_token_byte(byte: u8) -> bool {
     CLASSES[byte as usize] & TOKEN != 0
 }
 
 /// Whether every byte is a `tchar`, without branching on each one.
+#[never_panics]
 pub fn all_token_bytes(bytes: &[u8]) -> bool {
     let mut all = TOKEN;
     for byte in bytes.iter() {
@@ -207,23 +215,27 @@ pub fn all_token_bytes(bytes: &[u8]) -> bool {
     all & TOKEN != 0
 }
 
+#[never_panics]
 pub fn is_host_byte(byte: u8) -> bool {
     CLASSES[byte as usize] & HOST != 0
 }
 
 /// A byte of a header value: tab, a visible character or a space, or any
 /// byte from 0x80, which `is_field_value` leaves to UTF-8 to judge.
+#[never_panics]
 pub fn is_field_byte(byte: u8) -> bool {
     byte == b'\t' || (byte >= 0x20 && byte != 0x7f)
 }
 
 /// Whether a header value has only visible characters, spaces and tabs.
+#[never_panics]
 pub fn is_field_value(text: &str) -> bool {
     all_field_bytes(text.as_bytes())
 }
 
 /// Whether every byte passes `is_field_byte`. The same test, written without
 /// branches so that the compiler can check many bytes at once.
+#[never_panics]
 pub fn all_field_bytes(bytes: &[u8]) -> bool {
     let mut bad = 0u8;
     let mut i = 0usize;
@@ -239,10 +251,17 @@ pub fn all_field_bytes(bytes: &[u8]) -> bool {
 /// Sixteen bytes at a time first: a block is skipped when a branch-free test
 /// finds no `target` in it, and the first block with one is searched byte by
 /// byte. Up to 8 times faster than a plain loop.
-pub fn find_byte(bytes: &[u8], from: usize, to: usize, target: u8) -> usize {
-    let to = if to > bytes.len() { bytes.len() } else { to };
-    let mut i = from;
-    while i + 16 <= to {
+#[never_panics]
+pub fn find_byte(bytes: &[u8], from: usize, to: usize, target: u8) -> usize
+    ensures { (result ≤ length bytes.now) × (result ≤ to) × ((from ≤ to) → (from ≤ length bytes.now) → (from ≤ result)) }
+{
+    let end = if to > bytes.len() { bytes.len() } else { to };
+    let mut i = if from > end { end } else { from };
+    // A block fits while `i + 16 <= end`, that is `i <= end - 16`, written so
+    // that nothing can overflow and the test on `end` stays out of the loop.
+    let wide = end >= 16;
+    let limit = if wide { end - 16 } else { 0 };
+    while wide && i <= limit {
         let block = &bytes[i..i + 16];
         let mut hit = false;
         for byte in block.iter() {
@@ -253,13 +272,13 @@ pub fn find_byte(bytes: &[u8], from: usize, to: usize, target: u8) -> usize {
         }
         i += 16;
     }
-    while i < to {
+    while i < end {
         if bytes[i] == target {
             return i;
         }
         i += 1;
     }
-    to
+    end
 }
 
 #[cfg(test)]

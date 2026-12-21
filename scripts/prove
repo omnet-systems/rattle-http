@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+# Proves the server with Rattle and builds it from the proved code, without Bazel.
+#
+#   RATTLE_ROOT=/path/to/rattle scripts/prove
+#
+# This runs the steps that Rattle's Bazel rules run (bazel/proofs.bzl and bazel/rules.bzl), in order:
+# it checks the logic, proves each crate of the standard library, then rattle_http and the example
+# service, and asks for a verdict, which links the theorems and compiles the proved code at -O3 into
+# build/proved-server. Each crate's steps are skipped when their outputs are newer than everything they
+# read, so a second run only redoes what changed. The first run takes a while: Rattle's README puts the
+# logic and the standard library at about 5 minutes on 12 cores.
+#
+# Proving shows that the code has no undefined behaviour: no use after free, no out-of-bounds access, no
+# data race. In the Rust dialect, an overflow or a bad index still panics, which aborts the process.
+set -euo pipefail
+shopt -s globstar nullglob
+export LC_ALL=C
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+root=$(realpath "${RATTLE_ROOT:?set RATTLE_ROOT to a Rattle checkout with build/rattle}")
+compiler=$(realpath "${RATTLE_COMPILER:-$root/build/rattle}")
+work=$here/build/proof
+threads=${RATTLE_THREADS:-8}
+mkdir -p "$work"
+export GLIBC_TUNABLES=glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc.malloc.tcache_count=1000
+
+say() { echo "prove: $*" >&2; }
+
+# rattle STEP ARGUMENT...
+rattle() {
+  nice -n "${RATTLE_NICE:-10}" "$compiler" "$@"
+}
+
+# fresh OUTPUT INPUT...: whether OUTPUT exists and is newer than every INPUT and the compiler.
+fresh() {
+  local output=$1 input
+  shift
+  [ -e "$output" ] && [ "$output" -nt "$compiler" ] || return 1
+  for input; do
+    [ "$output" -nt "$input" ] || return 1
+  done
+}
+
+# --- The logic -------------------------------------------------------------------------------------
+
+# Each library, after those that it imports, as bazel/BUILD.bazel lists them: NAME FOLDER, where FOLDER
+# holds src/.
+compiler_libraries=(
+  std antt/lib native antt/lib/native collections antt/port/collections seplogic antt/port/seplogic
+  RattleIntegers logic/semantics/integers RattleTrees logic/semantics/trees RattleIeee logic/semantics/ieee
+  RattleLanguage logic/semantics/language RattleTypeCheck logic/guarantees/typecheck
+  RattleMemory logic/semantics/memory RattleDenotation logic/semantics/denotation
+  RattleMachine logic/semantics/machine RattleGuarantees logic/guarantees RattleLinuxInputs logic/linux/inputs
+  RattleAssembly logic/assembly RattleRoutines logic/routines
+)
+stated_libraries=(
+  RattleCallTable build/call-table RattleLinux logic/linux/calls RattleAssertions logic/assertions
+  RattleTriples logic/triples RattleOwnership logic/ownership RattleSpecs logic/specs
+  RattleLinuxSignatures logic/linux/signatures RattleDescriptions logic/descriptions
+  RattleGenerated logic/generated RattleSep logic/sep RattleTypes logic/types RattleContracts logic/contracts
+  RattleStatements logic/statements RattleCoroutines logic/coroutines RattleTyping logic/typing
+  RattleFutures logic/futures RattleGlue logic/glue reals antt/lib/reals RattleFloats logic/floats
+  RattleForeign logic/foreign RattleSwapping logic/swapping
+)
+crate_libraries=(
+  text antt/lib/native-text RattleChecker logic/checker RattleLinuxDescriptors logic/linux/descriptors
+  RattleReordering logic/reordering
+)
+linux_libraries=(RattleLinuxHost logic/linux/host)
+
+logic_words=()
+
+# hash_libraries NAME FOLDER...: prints each library's line, as bazel/hash_library.sh does for Bazel.
+hash_libraries() {
+  while (($#)); do
+    local name=$1 folder
+    folder=$(realpath "$root/$2")/src
+    shift 2
+    local files=()
+    local file
+    # Bazel's glob, which sorts its matches.
+    while IFS= read -r file; do files+=("${file#"$folder/"}"); done < <(printf '%s\n' "$folder"/**/*.antt | sort)
+    bash "$root/bazel/hash_library.sh" "$name" "$folder" "${files[@]}"
+    logic_words+=(--logic "$name=$folder")
+  done
+}
+
+hash_libraries "${compiler_libraries[@]}" "${stated_libraries[@]}" "${crate_libraries[@]}" > "$work/logic.hashes.new"
+crate_logic_words=("${logic_words[@]}")
+cp "$work/logic.hashes.new" "$work/linux_logic.hashes.new"
+hash_libraries "${linux_libraries[@]}" >> "$work/linux_logic.hashes.new"
+linux_logic_words=("${logic_words[@]}")
+
+# Keep the old lists, and so their times, when nothing changed.
+for list in logic linux_logic; do
+  if cmp -s "$work/$list.hashes.new" "$work/$list.hashes"; then
+    rm "$work/$list.hashes.new"
+  else
+    mv "$work/$list.hashes.new" "$work/$list.hashes"
+  fi
+done
+
+checked=$work/checked_logic
+linux_checked=$work/checked_linux_logic
+if ! fresh "$checked/.done" "$work/logic.hashes"; then
+  say "checking the logic"
+  rm -rf "$checked"
+  rattle logic --crate-name checked_logic --threads "$threads" --output "$checked" \
+    --logic-hashes "$work/logic.hashes" "${crate_logic_words[@]}"
+  touch "$checked/.done"
+fi
+if ! fresh "$linux_checked/.done" "$work/linux_logic.hashes" "$checked/.done"; then
+  say "checking the logic of Linux"
+  rm -rf "$linux_checked"
+  cp -RL "$checked" "$linux_checked"
+  chmod -R u+w "$linux_checked"
+  rm -f "$linux_checked/.done"
+  rattle logic --crate-name checked_linux_logic --threads 1 --output "$linux_checked" \
+    --logic-hashes "$work/linux_logic.hashes" "${linux_logic_words[@]}"
+  touch "$linux_checked/.done"
+fi
+crate_logic=(--checked-logic "$checked" --logic-hashes "$work/logic.hashes" "${crate_logic_words[@]}")
+linux_logic=(--checked-logic "$linux_checked" --logic-hashes "$work/linux_logic.hashes" "${linux_logic_words[@]}")
+
+# --- The crates ------------------------------------------------------------------------------------
+
+# What each crate is, as its BUILD.bazel says: its root, its direct dependencies, the standard
+# library's crates below it, and its attributes.
+declare -A crate_root crate_deps crate_library_below crate_depth crate_unproved crate_sliced crate_const_eval
+declare -A crate_specs crate_proofs crate_is_library crate_all_below
+
+# crate NAME ROOT DEPS LIBRARY_BELOW DEPTH SLICED CONST_EVAL IS_LIBRARY UNPROVED...
+crate() {
+  crate_root[$1]=$2 crate_deps[$1]=$3 crate_library_below[$1]=$4 crate_depth[$1]=$5
+  crate_sliced[$1]=$6 crate_const_eval[$1]=$7 crate_is_library[$1]=$8 crate_unproved[$1]="${*:9}"
+}
+
+lib=$root/library
+crate core "$lib/core/src/lib.rt" "" "" 2 yes no yes \
+  any-outline-unproved mem-unproved object-unproved slice-disjoint-unproved
+crate os "$lib/os/src/lib.rt" "core" "core" 1 yes no yes
+crate access "$lib/access/src/lib.rt" "core os" "core os" 0 yes no yes
+crate heap "$lib/heap/src/lib.rt" "core access os" "core os access" 4 yes yes yes
+crate global "$lib/global/src/lib.rt" "core" "core" -1 yes no yes
+crate alloc "$lib/alloc/src/lib.rt" "core global" "core global" 6 yes yes yes \
+  alloc-unproved object-unproved vec-unproved
+crate std "$lib/std/src/lib.rt" "core access alloc global heap os" "core os access heap global alloc" 9 yes yes yes \
+  error-unproved object-unproved rc-object-counts-unproved string-unproved sync-arc-object-counts-unproved
+crate rattle_http "$here/src/lib.rt" "core std" "core os access heap global alloc std" -1 no no no
+crate notes "$here/examples/notes/main.rt" "core std rattle_http" "core os access heap global alloc std" -1 no no no
+order=(core os access heap global alloc std rattle_http notes)
+
+# The folder of a crate's root, which holds src/, specs/ and proofs/.
+folder_of() { dirname "$(dirname "${crate_root[$1]}")"; }
+
+# antt_words OPTION FOLDER NAME: the specs/ or proofs/ files of crate NAME, as `OPTION PATH=FILE`.
+antt_words() {
+  local option=$1 kind=$2 base file
+  base=$(folder_of "$3")
+  for file in "$base/$kind"/**/*.antt; do
+    if [ "$kind" = specs ] && [[ $file == "$base/proofs/"* ]]; then
+      continue
+    fi
+    echo "$option"
+    echo "${file#"$base/$kind/"}=$file"
+  done
+}
+
+# The files that the contracts step reads: specs/, and proofs/Impls.antt with proofs/Impls/.
+contract_antt() {
+  local base
+  base=$(folder_of "$1")
+  antt_words --antt specs "$1"
+  for file in "$base/proofs/Impls.antt" "$base"/proofs/Impls/*.antt; do
+    [ -f "$file" ] && printf '%s\n%s\n' --antt "../proofs/${file#"$base/proofs/"}=$file"
+  done
+  return 0
+}
+
+# Names and words for a crate's steps.
+crate_words() {
+  local name=$1 step=$2 library=""
+  if [ "$step" = contracts ]; then
+    library=${crate_library_below[$name]// /,}
+  fi
+  if [ "${crate_is_library[$name]}" = yes ]; then
+    library=${library:+$library,}$name
+  fi
+  echo --crate-name
+  echo "$name"
+  if [ -n "$library" ]; then
+    echo --library-crates
+    echo "$library"
+  fi
+}
+
+depth_words() {
+  if [ "${crate_depth[$1]}" -ge 0 ]; then
+    printf '%s\n%s\n' --max-type-depth "${crate_depth[$1]}"
+  fi
+}
+
+interface_words() {
+  local dep
+  for dep in ${crate_deps[$1]}; do
+    printf '%s\n%s\n' --interface "$work/$dep.rti"
+  done
+  if [ "${crate_const_eval[$1]}" = yes ]; then
+    for dep in ${crate_deps[$1]}; do
+      printf '%s\n%s\n' --codegen-interface "$work/$dep.rtc"
+    done
+  fi
+}
+
+# What the interface and bodies steps read: each dependency's interface and codegen interface.
+source_interface_words() {
+  local dep
+  for dep in ${crate_deps[$1]}; do
+    printf '%s\n%s\n' --interface "$work/$dep.rti" --codegen-interface "$work/$dep.rtc"
+  done
+}
+
+# The contracts that a crate's proving steps read: its direct dependencies' and the library's below it.
+contracts_words() {
+  local seen=" " dep
+  for dep in ${crate_deps[$1]} ${crate_library_below[$1]}; do
+    if [[ $seen != *" $dep "* ]]; then
+      seen+="$dep "
+      printf '%s\n%s\n' --contracts "$work/$dep.contracts"
+    fi
+  done
+}
+
+# Every crate below, at any depth, in link order.
+all_below() {
+  local name=$1 dep result=" "
+  for dep in ${crate_deps[$name]}; do
+    local below
+    for below in ${crate_all_below[$dep]} "$dep"; do
+      [[ $result == *" $below "* ]] || result+="$below "
+    done
+  done
+  echo "$result"
+}
+
+sources_of() {
+  local base
+  base=$(folder_of "$1")
+  printf '%s\n' "$base"/src/**/*.rt "$base"/src/**/*.rs "$base"/specs/**/*.antt "$base"/proofs/**/*.antt
+}
+
+theorems=()
+bodies=()
+for name in "${order[@]}"; do
+  crate_all_below[$name]=$(all_below "$name")
+  mapfile -t sources < <(sources_of "$name")
+  mapfile -t inputs < <(for dep in ${crate_all_below[$name]}; do echo "$work/$dep.rti"; [ -f "$work/$dep.contracts" ] && echo "$work/$dep.contracts"; done)
+  mapfile -t interfaces < <(interface_words "$name")
+  mapfile -t source_interfaces < <(source_interface_words "$name")
+  mapfile -t words < <(crate_words "$name" other)
+  mapfile -t depth < <(depth_words "$name")
+
+  if ! fresh "$work/$name.rti" "${sources[@]}" "${inputs[@]}"; then
+    say "$name: interface and bodies"
+    rattle interface "${words[@]}" --threads 1 --output "$work/$name.rti" "${source_interfaces[@]}" \
+      --codegen-output "$work/$name.rtc" "${crate_root[$name]}"
+    rattle bodies "${words[@]}" --threads 1 --output "$work/$name.rtb" "${source_interfaces[@]}" \
+      --export-output "$work/$name.rtg" "${crate_root[$name]}"
+  fi
+  bodies+=(--bodies "$work/$name.rtb")
+
+  mapfile -t contracts < <(contracts_words "$name")
+  mapfile -t unproved < <(for module in ${crate_unproved[$name]}; do printf '%s\n%s\n' --unproved-module "$module"; done)
+  mapfile -t proofs < <(antt_words --antt proofs "$name")
+
+  if [ "$name" = notes ]; then
+    # The program: its theorem checks its own contracts, and the verdict its types.
+    mapfile -t specs < <(antt_words --spec specs "$name")
+    if ! fresh "$work/$name.theorem" "$work/$name.rti" "${inputs[@]}"; then
+      say "$name: theorem"
+      rattle theorem "${words[@]}" --output "$work/$name.theorem" --threads "$threads" "${crate_logic[@]}" \
+        "${depth[@]}" "${interfaces[@]}" "${contracts[@]}" "${unproved[@]}" "${proofs[@]}" "${specs[@]}" \
+        --untracked "${crate_root[$name]}"
+    fi
+    theorems+=("$work/$name.theorem")
+    continue
+  fi
+
+  mapfile -t contract_files < <(contract_antt "$name")
+  mapfile -t contract_step_words < <(crate_words "$name" contracts)
+  if ! fresh "$work/$name.contracts" "$work/$name.rti" "${inputs[@]}"; then
+    say "$name: contracts"
+    rattle contracts "${contract_step_words[@]}" --output "$work/$name.contracts" --threads "$threads" \
+      "${crate_logic[@]}" "${depth[@]}" "${interfaces[@]}" "${contracts[@]}" "${contract_files[@]}" \
+      --untracked "${crate_root[$name]}"
+  fi
+
+  sliced=()
+  [ "${crate_sliced[$name]}" = yes ] && sliced=(--sliced)
+  if ! fresh "$work/$name.theorem" "$work/$name.contracts"; then
+    say "$name: theorem"
+    rattle theorem "${words[@]}" --output "$work/$name.theorem" --threads "$threads" "${crate_logic[@]}" \
+      "${depth[@]}" "${interfaces[@]}" "${contracts[@]}" --contracts "$work/$name.contracts" \
+      "${unproved[@]}" "${proofs[@]}" "${sliced[@]}" --untracked "${crate_root[$name]}"
+  fi
+
+  mapfile -t below < <(for dep in ${crate_all_below[$name]}; do printf '%s\n%s\n' --contracts "$work/$dep.contracts"; done)
+  if ! fresh "$work/$name.typing" "$work/$name.theorem"; then
+    say "$name: typing"
+    rattle typing "${words[@]}" --output "$work/$name.typing" --threads "$threads" "${crate_logic[@]}" \
+      "${below[@]}" "$work/$name.theorem" "${sliced[@]}"
+  fi
+  # A sliced crate's verdict type checks its own slice, from the untyped theorem.
+  if [ "${crate_sliced[$name]}" = yes ]; then
+    theorems+=("$work/$name.theorem")
+  else
+    theorems+=("$work/$name.typing")
+  fi
+done
+
+say "verdict"
+rattle verdict --crate-name notes --output "$work/notes.verdict" --threads "$threads" "${linux_logic[@]}" \
+  -O3 --whole-program "${bodies[@]}" "${theorems[@]}"
+cp "$work/notes.verdict" "$here/build/proved-server"
+say "proved and built build/proved-server"

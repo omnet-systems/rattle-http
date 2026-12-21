@@ -16,6 +16,7 @@ pub enum Method {
 
 impl Method {
     /// Methods are case-sensitive, so `get` is `Other`.
+    #[never_panics]
     pub fn parse(text: &str) -> Method {
         match text {
             "GET" => Method::Get,
@@ -26,6 +27,28 @@ impl Method {
             "DELETE" => Method::Delete,
             "OPTIONS" => Method::Options,
             _ => Method::Other,
+        }
+    }
+
+    /// The same as `parse`, for the bytes of a request line.
+    #[never_panics]
+    pub fn from_bytes(bytes: &[u8]) -> Method {
+        if bytes == b"GET" {
+            Method::Get
+        } else if bytes == b"HEAD" {
+            Method::Head
+        } else if bytes == b"POST" {
+            Method::Post
+        } else if bytes == b"PUT" {
+            Method::Put
+        } else if bytes == b"PATCH" {
+            Method::Patch
+        } else if bytes == b"DELETE" {
+            Method::Delete
+        } else if bytes == b"OPTIONS" {
+            Method::Options
+        } else {
+            Method::Other
         }
     }
 
@@ -44,6 +67,7 @@ impl Method {
 
     /// Whether a request with this method may carry a body without
     /// announcing it, as RFC 9112 asks of POST, PUT and PATCH.
+    #[never_panics]
     pub fn needs_length(&self) -> bool {
         match self {
             Method::Post | Method::Put | Method::Patch => true,

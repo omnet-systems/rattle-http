@@ -212,15 +212,17 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, &'static str> {
 
 /// Splits a raw path into decoded segments. `None` if one doesn't decode, or
 /// is `.` or `..` before or after decoding, or holds a NUL.
+#[never_panics]
 pub fn split_path(raw_path: &str) -> Option<Vec<String>> {
     let mut segments: Vec<String> = Vec::new();
     if raw_path == "/" || raw_path == "*" {
         return Some(segments);
     }
-    if !raw_path.starts_with('/') {
-        return None;
-    }
-    for piece in raw_path[1..].split('/') {
+    let rest = match raw_path.strip_prefix('/') {
+        Some(rest) => rest,
+        None => return None,
+    };
+    for piece in rest.split('/') {
         let decoded = percent_decode(piece, false)?;
         if decoded == "." || decoded == ".." || decoded.contains('\0') {
             return None;
@@ -232,15 +234,17 @@ pub fn split_path(raw_path: &str) -> Option<Vec<String>> {
 
 /// The segments of a path that has no `%`, as slices of it, under the same
 /// rules as `split_path`.
+#[never_panics]
 fn split_raw(raw_path: &str) -> Option<Vec<&str>> {
     let mut segments: Vec<&str> = Vec::new();
     if raw_path == "/" || raw_path == "*" {
         return Some(segments);
     }
-    if !raw_path.starts_with('/') {
-        return None;
-    }
-    for piece in raw_path[1..].split('/') {
+    let rest = match raw_path.strip_prefix('/') {
+        Some(rest) => rest,
+        None => return None,
+    };
+    for piece in rest.split('/') {
         if piece == "." || piece == ".." || piece.contains('\0') {
             return None;
         }

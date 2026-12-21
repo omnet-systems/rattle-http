@@ -28,7 +28,7 @@ fn main() {
 Rattle's goal is software whose correctness rests on a small trusted base. This framework follows that in what it can already do:
 
 - **Nothing unbounded.** Every buffer, count and wait has a limit with a safe default: the head, headers, body, chunk lines, trailers, query pairs, JSON depth, request time, idle time, workers and the accept queue.
-- **Written not to panic.** In the dialect a panic aborts the process, so the parser and server are written so that no client input can reach an overflow, an out-of-bounds index or an `unwrap`. No proof covers that yet. Unit tests push 20,000 mutated requests through the parser, split into random pieces, and the socket tests fire mutated requests at the running server.
+- **Proved.** `scripts/prove` gets a verdict from Rattle for the whole service: it has no undefined behavior. On top of that, the request parser and the code around it are proved never to panic, which in the dialect would abort the process, whatever bytes a client sends. See [Proofs](#proofs).
 - **Strict parsing.** Ambiguous requests, the raw material of request smuggling, are refused, not guessed at.
 - **Safe defaults.** Security headers, `HttpOnly` and `SameSite=Strict` cookies, `Host` checks against DNS rebinding, CORS off, local-only redirects and traversal-proof static files.
 - **Honest limits.** [SECURITY.md](SECURITY.md) lists what is and isn't defended or proved.
@@ -80,11 +80,25 @@ curl 'http://127.0.0.1:8080/notes?q=milk'
 
 Everything that runs in the server is Rattle: the framework is the crate `rattle_http` in [`src/`](src), in Rattle's Rust dialect, and the example service is the crate `notes` in [`examples/notes/`](examples/notes), which depends on it and on Rattle's standard library only. No foreign code is linked.
 
-`scripts/build` uses Rattle's own steps: it builds the crate with its tests, links Rattle's test harness from `bazel/harness/plain.rt`, runs each test in its own process with `bazel/run_tests.sh`, and then builds the service at `-O3`. These builds pass `--unproved`, so no theorem covers them yet; the next section is about proofs.
+`scripts/build` uses Rattle's own steps: it builds the crate with its tests, links Rattle's test harness from `bazel/harness/plain.rt`, runs each test in its own process with `bazel/run_tests.sh`, and then builds the service at `-O3 --whole-program` into `build/server`. It passes `--unproved`, which is fast for iterating. `scripts/prove` makes the proved build, `build/proved-server`, from the same source.
 
 ## Proofs
 
-The dialect gives every safe function a memory safety proof with no annotations, so a proved build of the service would get a verdict that it has no undefined behavior. That build needs Rattle's checked logic and the standard library's proofs, which Rattle's Bazel rules produce. It hasn't been run yet.
+```sh
+RATTLE_ROOT=/path/to/rattle scripts/prove
+```
+
+`scripts/prove` runs the steps that Rattle's Bazel rules run, without Bazel. It checks Rattle's logic, proves each crate of the standard library, proves `rattle_http` and the example service, and asks for a verdict, which links the theorems and compiles the proved code at `-O3 --whole-program` into `build/proved-server`. The first run takes about 20 minutes on 8 threads; after that, only what changed is proved again, which for an edit to this crate takes about a minute. It uses no axioms.
+
+What the verdict proves:
+
+- **No undefined behavior anywhere in the service.** The dialect gives every safe function a memory safety proof with no annotations: no use after free, no out-of-bounds access, no data race.
+- **The request path never panics.** These functions are `#[never_panics]`, so whatever the input, every index is in bounds and no arithmetic overflows: `parse_head`, `scan_head`, `find_head_end`, `parse_chunk_size`, `parse_length`, the byte scans and character classes in `encoding`, `percent_decode`, the router's path splitting, `Response::encode_into` and the JSON string and number writers.
+- **Contracts on the scans.** `find_byte` and `trim_range` have `ensures` clauses that bound their results, and [`proofs/Invariants.antt`](proofs/Invariants.antt) gives the loop invariants that prove them. The parser's own safety rests on those contracts.
+
+Proving found two edge cases, both fixed: `find_byte` could overflow computing `from + 16` for a `from` near `usize::MAX`, and `trim_range` indexed past the slice for a `to` beyond its end. Neither could be reached from the server's own calls, but nothing showed that until the proof.
+
+What isn't proved: that the parser follows RFC 9112, that the router picks the right handler, and that functions outside the list above never panic; for those, the tests are the evidence. Everything runs on Rattle's trusted base, which [its threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) describes.
 
 ## Layout
 
@@ -92,6 +106,7 @@ The dialect gives every safe function a memory safety proof with no annotations,
 |---|---|
 | [`src/`](src) | The crate `rattle_http`: `parse`, `router`, `request`, `response`, `json`, `app`, `server`, `config`, `cors`, `files`, `encoding`, `method` |
 | [`examples/notes/main.rt`](examples/notes/main.rt) | The example service |
+| [`proofs/`](proofs) | Loop invariants and the default tactic for the proved build |
 | [`tests/test_server.py`](tests/test_server.py) | Socket tests, Python standard library only |
 | [`bench/`](bench) | The load generator, comparison servers and results |
 | [`docs/GUIDE.md`](docs/GUIDE.md) | How to use the framework |

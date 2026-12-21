@@ -1,0 +1,42 @@
+-- Loop invariants for the functions marked #[never_panics].
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattle_http.crate.given use json-push_int-given, encoding-find_byte-given, parse-trim_range-given, response-push_decimal-given, parse-parse_chunk_size-given
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌+◌
+from native.List use length
+
+-- `end` only shrinks from a bound already clamped to the slice.
+abbrev pub parse-trim_range {𝓁} : parse-trim_range-given {𝓁, _}
+parse-trim_range = record {
+  loop-start = λ now. (now.start ≤ now.end) × ((now.args.from ≤ now.to) → (now.args.from ≤ now.start));
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ now.to) × ((now.args.from ≤ now.to) → (now.args.from ≤ now.start));
+}
+
+-- `at` starts at the buffer's length, 20, and only goes down.
+abbrev pub response-push_decimal {𝓁} : response-push_decimal-given {𝓁, _}
+response-push_decimal = record {
+  loop-at = λ now. now.at ≤ 20;
+}
+
+-- `i` counts the hex digits read, which lie within the line.
+abbrev pub parse-parse_chunk_size {𝓁} : parse-parse_chunk_size-given {𝓁, _}
+parse-parse_chunk_size = record {
+  loop-i = λ now. now.i ≤ length now.args.line.now;
+  loop-j = λ now. ⊤;
+  loop-byte = λ now. ⊤;
+}
+
+-- `i` starts at `from`, or at `end` if `from` is past it, and stays within `end`.
+abbrev pub encoding-find_byte {𝓁} : encoding-find_byte-given {𝓁, _}
+encoding-find_byte = record {
+  loop-wide = λ now. (now.i ≤ now.end) × ((now.args.from ≤ now.end) → (now.args.from ≤ now.i));
+  loop-byte = λ now. (now.i ≤ now.limit) × (now.limit + 16 ≤ now.end) × ((now.args.from ≤ now.end) → (now.args.from ≤ now.i));
+  loop-i = λ now. (now.i ≤ now.end) × ((now.args.from ≤ now.end) → (now.args.from ≤ now.i));
+}
+
+abbrev pub json-push_int {𝓁} : json-push_int-given {𝓁, _}
+json-push_int = record {
+  loop-at = λ now. now.at ≤ 20;
+  loop-digit = λ now. ⊤;
+}
