@@ -16,7 +16,7 @@ use super::response::{Frame, Response};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,9 @@ struct Shared {
     /// Workers waiting for a connection.
     idle: AtomicUsize,
     stopping: AtomicBool,
+    /// Seconds since the Unix epoch, kept current by the clock thread, so that
+    /// a worker reads one atomic per request rather than the system clock.
+    second: AtomicU64,
 }
 
 /// A server running in the background.
@@ -77,6 +80,7 @@ pub fn start(app: App, config: Config) -> std::io::Result<Running> {
         queued: AtomicUsize::new(0),
         idle: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
+        second: AtomicU64::new(unix_second()),
     });
     let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(workers);
     let mut i = 0usize;
@@ -89,6 +93,8 @@ pub fn start(app: App, config: Config) -> std::io::Result<Running> {
         handles.push(thread::spawn(move || work(&shared, ids)));
         i += 1;
     }
+    let ticking = shared.clone();
+    handles.push(thread::spawn(move || tick(&ticking)));
     let accepting = shared.clone();
     let acceptor = thread::spawn(move || {
         accept_loop(&accepting, &listener);
@@ -217,16 +223,38 @@ impl Clock {
         }
     }
 
-    fn now(&mut self) -> &str {
-        let second = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.as_secs(),
-            Err(_) => 0,
-        };
+    fn now(&mut self, shared: &Shared) -> &str {
+        let second = shared.second.load(Ordering::Relaxed);
         if second != self.second {
             self.second = second;
             self.text = http_date(second);
         }
         &self.text
+    }
+}
+
+fn unix_second() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+/// Keeps `shared.second` current: it wakes just after each second begins,
+/// so the `Date` header is at most a few milliseconds behind, and at least
+/// every 100 ms, to stop with the server.
+fn tick(shared: &Shared) {
+    while !shared.stopping.load(Ordering::SeqCst) {
+        let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration,
+            Err(_) => Duration::from_secs(0),
+        };
+        shared.second.store(now.as_secs(), Ordering::Relaxed);
+        let into = now.subsec_nanos() as u64;
+        let rest = 1_000_000_000u64.saturating_sub(into);
+        // At most 100 ms, so that shutting down doesn't wait on it.
+        let nap = if rest + 1_000_000 < 100_000_000 { rest + 1_000_000 } else { 100_000_000 };
+        thread::sleep(Duration::from_nanos(nap));
     }
 }
 
@@ -257,7 +285,7 @@ fn serve_connection(shared: &Shared, stream: TcpStream, peer: SocketAddr, clock:
                             include_body: true,
                             keep_alive: false,
                             announce_keep_alive: false,
-                            date: clock.now(),
+                            date: clock.now(shared),
                             request_id: 0,
                         };
                         response.encode_into(&mut wire.pending, &frame);
@@ -290,7 +318,7 @@ fn serve_connection(shared: &Shared, stream: TcpStream, peer: SocketAddr, clock:
             include_body: request.method != Method::Head,
             keep_alive,
             announce_keep_alive: request.minor_version == 0,
-            date: clock.now(),
+            date: clock.now(shared),
             request_id: request.id,
         };
         // Held back until the next read has to wait, so that replies to
