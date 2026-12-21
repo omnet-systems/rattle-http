@@ -2,6 +2,10 @@
 
 A strict, fast HTTP/1.1 backend framework written in the Rust dialect of [Rattle](https://github.com/anthropics/rattle) and built by the Rattle compiler, with no dependencies beyond Rattle's standard library.
 
+- **Proved:** Rattle proves the whole server free of undefined behavior, and proves its request parser never panics, whatever bytes a client sends.
+- **Fast:** it leads hyper, axum and Go in every scenario of [our benchmark](#performance), and beats nginx with one connection and with pipelining.
+- **Write-up:** [Proved and fast](docs/PROVED_AND_FAST.md) explains how the code was made both provable and fast.
+
 ```rust
 #![dialect(Rust)]
 
@@ -50,7 +54,7 @@ The [guide](docs/GUIDE.md) covers all of it, and [examples/notes/main.rt](exampl
 
 `scripts/bench` compares rattle-http with nginx, hyper, axum, Go's `net/http`, Node.js, the JDK's built-in server and Python's `http.server`, on the TechEmpower `/plaintext` and `/json` routes, with and without keep-alive and pipelining. See [the method and caveats](bench/README.md).
 
-The latest run, on an Intel Core 7 150U laptop with nothing else running (servers on CPUs 0-5, load generator on 6-11, median of 3 rounds of 8 s). The full report, with latencies, errors and memory, is [bench/results/2026-12-21-2030.md](bench/results/2026-12-21-2030.md).
+The latest run, on an Intel Core 7 150U laptop with no other workload (servers on CPUs 0-5, load generator on 6-11, median of 3 rounds of 8 s). The full report, with latencies, errors and memory, is [bench/results/2026-12-21-2030.md](bench/results/2026-12-21-2030.md). The load average in the report counts the benchmark's own threads: up to 256 client threads, and as many server threads.
 
 | Requests per second | rattle-http | nginx | hyper | axum | Go | Node | Java | Python |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -123,6 +127,7 @@ What isn't proved: that the parser follows RFC 9112, that the router picks the r
 | [`tests/test_server.py`](tests/test_server.py) | Socket tests, Python standard library only |
 | [`bench/`](bench) | The load generator, comparison servers and results |
 | [`docs/GUIDE.md`](docs/GUIDE.md) | How to use the framework |
+| [`docs/PROVED_AND_FAST.md`](docs/PROVED_AND_FAST.md) | What is proved, and how the code was made fast |
 
 ## Limits
 
