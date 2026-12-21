@@ -1,0 +1,238 @@
+//! An application: routes, hooks and settings that a server runs.
+
+use super::config::Config;
+use super::cors::Cors;
+use super::files::Files;
+use super::method::Method;
+use super::request::Request;
+use super::response::Response;
+use super::router::{Found, Handler, Router};
+use super::server::{self, Running};
+
+/// Runs before routing. Returning a response skips the handler, as for a
+/// failed sign-in.
+pub type Before = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+
+/// Runs after the handler, and may change its response.
+pub type After = Box<dyn Fn(&Request, &mut Response) + Send + Sync>;
+
+pub struct App {
+    router: Router,
+    before: Vec<Before>,
+    after: Vec<After>,
+    cors: Option<Cors>,
+    not_found: Option<Handler>,
+}
+
+impl App {
+    pub fn new() -> App {
+        App {
+            router: Router::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            cors: None,
+            not_found: None,
+        }
+    }
+
+    /// Routes `method` and `pattern` to `handler`. See `router` for patterns.
+    pub fn route<F>(&mut self, method: Method, pattern: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> Response + Send + Sync + 'static,
+    {
+        self.router.add(method, pattern, Box::new(handler));
+        self
+    }
+
+    /// Also answers HEAD, with the same headers and no body.
+    pub fn get<F>(&mut self, pattern: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> Response + Send + Sync + 'static,
+    {
+        self.route(Method::Get, pattern, handler)
+    }
+
+    pub fn post<F>(&mut self, pattern: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> Response + Send + Sync + 'static,
+    {
+        self.route(Method::Post, pattern, handler)
+    }
+
+    pub fn put<F>(&mut self, pattern: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> Response + Send + Sync + 'static,
+    {
+        self.route(Method::Put, pattern, handler)
+    }
+
+    pub fn patch<F>(&mut self, pattern: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> Response + Send + Sync + 'static,
+    {
+        self.route(Method::Patch, pattern, handler)
+    }
+
+    pub fn delete<F>(&mut self, pattern: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> Response + Send + Sync + 'static,
+    {
+        self.route(Method::Delete, pattern, handler)
+    }
+
+    /// Runs `hook` before routing, in the order added.
+    pub fn before<F>(&mut self, hook: F) -> &mut App
+    where
+        F: Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+    {
+        self.before.push(Box::new(hook));
+        self
+    }
+
+    /// Runs `hook` on every response, in the order added, including errors
+    /// from routing.
+    pub fn after<F>(&mut self, hook: F) -> &mut App
+    where
+        F: Fn(&Request, &mut Response) + Send + Sync + 'static,
+    {
+        self.after.push(Box::new(hook));
+        self
+    }
+
+    pub fn cors(&mut self, cors: Cors) -> &mut App {
+        self.cors = Some(cors);
+        self
+    }
+
+    /// Replaces the default 404 reply.
+    pub fn not_found<F>(&mut self, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> Response + Send + Sync + 'static,
+    {
+        self.not_found = Some(Box::new(handler));
+        self
+    }
+
+    /// Serves the files in `folder` under `prefix`, such as `/assets`.
+    /// Panics at startup if `folder` isn't a readable folder.
+    pub fn files(&mut self, prefix: &str, folder: &str) -> &mut App {
+        let files = match Files::new(folder) {
+            Ok(files) => files,
+            Err(error) => panic!("cannot serve {:?}: {}", folder, error),
+        };
+        let prefix = prefix.trim_end_matches('/');
+        let pattern = format!("{}/*path", prefix);
+        self.get(&pattern, move |request: &Request| {
+            let relative = request.param("path").unwrap_or("");
+            files.serve(request, relative)
+        })
+    }
+
+    /// The patterns routed so far, with the methods each allows.
+    pub fn routes(&self) -> Vec<(String, String)> {
+        self.router.describe()
+    }
+
+    /// Answers one request without a network, as the server does. It fills
+    /// in `request.params`.
+    pub fn dispatch(&self, request: &mut Request) -> Response {
+        let mut response = self.respond(request);
+        for hook in self.after.iter() {
+            hook(request, &mut response);
+        }
+        if let Some(cors) = &self.cors {
+            cors.decorate(request, &mut response);
+        }
+        response
+    }
+
+    fn respond(&self, request: &mut Request) -> Response {
+        if request.method == Method::Other {
+            return Response::error(501, "method not implemented");
+        }
+        for hook in self.before.iter() {
+            if let Some(response) = hook(request) {
+                return response;
+            }
+        }
+        if let Some(cors) = &self.cors {
+            if let Some(response) = cors.preflight(request) {
+                return response;
+            }
+        }
+        if request.path == "*" {
+            return Response::no_content().with_header("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+        }
+        match self.router.find(request.method, &request.path) {
+            Found::Handler(handler, params) => {
+                request.params = params;
+                handler(request)
+            }
+            Found::WrongMethod(allow) => {
+                Response::error(405, "method not allowed for this route").with_header("Allow", &allow)
+            }
+            Found::Options(allow) => Response::no_content().with_header("Allow", &allow),
+            Found::NotFound => match &self.not_found {
+                Some(handler) => handler(request),
+                None => Response::error(404, "no such route"),
+            },
+            Found::BadPath => Response::error(400, "malformed path"),
+        }
+    }
+
+    /// Starts serving on 127.0.0.1 in the background.
+    pub fn bind(self, config: Config) -> std::io::Result<Running> {
+        server::start(self, config)
+    }
+
+    /// Serves on 127.0.0.1 until the process ends. Prints the address first.
+    pub fn serve(self, config: Config) -> std::io::Result<()> {
+        let running = self.bind(config)?;
+        println!("listening on http://{}", running.local_addr());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        running.wait();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatches_with_hooks() {
+        let mut app = App::new();
+        app.get("/hello/:name", |request: &Request| {
+            Response::text(200, &format!("hello {}", request.param("name").unwrap_or("")))
+        });
+        app.before(|request: &Request| {
+            if request.path.starts_with("/private") {
+                request.require_bearer("token")
+            } else {
+                None
+            }
+        });
+        app.post("/private/thing", |_request: &Request| Response::no_content());
+        app.after(|_request: &Request, response: &mut Response| {
+            response.set_header("X-App", "test");
+        });
+
+        let mut hello = Request::new(Method::Get, "/hello/r%C3%A4ttle");
+        let response = app.dispatch(&mut hello);
+        assert!(response.body == "hello r\u{e4}ttle".as_bytes().to_vec());
+        assert!(response.header("x-app") == Some("test"));
+
+        let mut denied = Request::new(Method::Post, "/private/thing");
+        assert!(app.dispatch(&mut denied).status == 401);
+        let mut allowed = Request::new(Method::Post, "/private/thing").with_header("Authorization", "Bearer token");
+        assert!(app.dispatch(&mut allowed).status == 204);
+
+        assert!(app.dispatch(&mut Request::new(Method::Other, "/hello/x")).status == 501);
+        assert!(app.dispatch(&mut Request::new(Method::Delete, "/hello/x")).status == 405);
+        assert!(app.dispatch(&mut Request::new(Method::Get, "/nope")).status == 404);
+        assert!(app.dispatch(&mut Request::new(Method::Get, "/hello/..")).status == 400);
+        let options = app.dispatch(&mut Request::new(Method::Options, "/hello/x"));
+        assert!(options.status == 204);
+        assert!(options.header("allow") == Some("GET, HEAD, OPTIONS"));
+    }
+}

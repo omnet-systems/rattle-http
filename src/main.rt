@@ -1,150 +1,400 @@
 #![dialect(Rust)]
 
-//! A small HTTP/1.1 backend framework that listens on loopback only, and an
-//! example service built with it.
+//! An example service on the Rattle HTTP framework in `http/`.
 //!
-//! Framework API:
-//! - `Server::bind_loopback(port, limits)` binds 127.0.0.1:`port` (0 picks a free port).
-//! - `Server::serve(handler)` accepts connections one at a time and calls
-//!   `handler: fn(&Request) -> Response` for each well-formed request.
-//! - `Request` has `method`, `path`, `query`, `headers` and `body`, with `header(name)`
-//!   and `body_text()`.
-//! - `Response::{text, json, error, empty}` build replies, and `with_header` adds one.
-//! - `json_string` escapes text for a JSON string literal.
+//! Routes:
+//! - `GET /`                 a short text index of the routes
+//! - `GET /health`           `{"status":"ok"}`
+//! - `GET /plaintext`        `Hello, World!`, as in the TechEmpower benchmarks
+//! - `GET /json`             `{"message":"Hello, World!"}`, likewise
+//! - `GET /hello/:name`      `{"hello":"<name>"}`
+//! - `GET /echo?query`       `{"query":"<raw query>","pairs":{...}}`
+//! - `POST /echo`            `{"length":N,"content_type":...,"body":"..."}` for UTF-8 bodies
+//! - `GET /notes`            the notes, optionally `?q=text` to filter
+//! - `GET /notes/:id`        one note
+//! - `POST /notes`           `{"text":"..."}` adds a note (bearer token)
+//! - `PUT /notes/:id`        `{"text":"..."}` replaces a note (bearer token)
+//! - `DELETE /notes/:id`     removes a note (bearer token)
+//! - `GET /static/*path`     files from `--static FOLDER`, if given
 //!
-//! Each connection carries one request, and is closed after the response.
-//!
-//! Example routes:
-//! - `GET /health`   -> `{"status":"ok"}`
-//! - `GET /`         -> a short text index
-//! - `GET /echo?q`   -> `{"query":"q"}`
-//! - `POST /echo`    -> `{"length":N,"content_type":...,"body":"..."}` (UTF-8 bodies only)
-//!
-//! Usage: `main [PORT]`, where PORT defaults to 8080.
+//! Usage: `server [PORT] [--quiet] [--workers N] [--static FOLDER]`. PORT
+//! defaults to 8080, and 0 picks a free port. The token comes from
+//! `RATTLE_HTTP_TOKEN`, or is generated and printed at startup.
 
 mod http;
-use http::*;
-use std::io::Write;
 
-fn route(request: &Request) -> Response {
-    match request.path.as_str() {
-        "/" => match request.method {
-            Method::Get | Method::Head => Response::text(
-                200,
-                "rattle-http example\nGET /health\nGET /echo?query\nPOST /echo\n",
-            ),
-            _ => method_not_allowed("GET, HEAD"),
-        },
-        "/health" => match request.method {
-            Method::Get | Method::Head => Response::json(200, "{\"status\":\"ok\"}"),
-            _ => method_not_allowed("GET, HEAD"),
-        },
-        "/echo" => match request.method {
-            Method::Get | Method::Head => echo_query(request),
-            Method::Post => echo(request),
-            _ => method_not_allowed("GET, HEAD, POST"),
-        },
-        _ => Response::error(404, "no such route"),
+use http::json::{self, Value};
+use http::{App, Config, Request, Response};
+use std::sync::{Arc, Mutex};
+
+/// Most notes kept, and most characters in one.
+const MAX_NOTES: usize = 10_000;
+const MAX_NOTE_CHARS: usize = 2_000;
+
+struct Note {
+    id: u64,
+    text: String,
+}
+
+struct Notes {
+    items: Vec<Note>,
+    next_id: u64,
+}
+
+impl Notes {
+    fn to_json(note: &Note) -> Value {
+        json::object().with("id", note.id).with("text", note.text.as_str())
     }
 }
 
-fn method_not_allowed(allow: &str) -> Response {
-    Response::error(405, "method not allowed for this route").with_header("Allow", allow)
+struct Options {
+    port: u16,
+    quiet: bool,
+    workers: Option<usize>,
+    folder: Option<String>,
 }
 
-fn echo(request: &Request) -> Response {
-    let text = match request.body_text() {
-        Some(text) => text,
-        None => return Response::error(415, "body must be UTF-8 text"),
+fn parse_options() -> Result<Options, String> {
+    let mut options = Options {
+        port: 8080,
+        quiet: false,
+        workers: None,
+        folder: None,
     };
-    let mut json = String::from("{\"length\":");
-    json.push_str(&request.body.len().to_string());
-    json.push_str(",\"content_type\":");
-    match request.header("content-type") {
-        Some(kind) => json.push_str(&json_string(kind)),
-        None => json.push_str("null"),
-    }
-    json.push_str(",\"body\":");
-    json.push_str(&json_string(text));
-    json.push('}');
-    Response::json(200, &json)
-}
-
-/// `GET /echo?anything` returns the raw query text.
-fn echo_query(request: &Request) -> Response {
-    let mut json = String::from("{\"query\":");
-    json.push_str(&json_string(&request.query));
-    json.push('}');
-    Response::json(200, &json)
-}
-
-fn port_from_args() -> Result<u16, String> {
     let mut args = std::env::args();
     let _program = args.next();
-    let port = match args.next() {
-        None => return Ok(8080),
-        Some(text) => match text.parse::<u16>() {
-            Ok(port) => port,
-            Err(_) => return Err(format!("not a port number: {}", text)),
-        },
-    };
-    if args.next().is_some() {
-        return Err(String::from("usage: main [PORT]"));
+    let mut port_seen = false;
+    while let Some(arg) = args.next() {
+        if arg == "--quiet" {
+            options.quiet = true;
+        } else if arg == "--static" {
+            match args.next() {
+                Some(folder) => options.folder = Some(folder),
+                None => return Err(String::from("--static needs a folder")),
+            }
+        } else if arg == "--workers" {
+            match args.next().and_then(|text: String| text.parse::<usize>().ok()) {
+                Some(count) => options.workers = Some(count),
+                None => return Err(String::from("--workers needs a number")),
+            }
+        } else if !port_seen {
+            match arg.parse::<u16>() {
+                Ok(port) => options.port = port,
+                Err(_) => return Err(format!("not a port number: {}", arg)),
+            }
+            port_seen = true;
+        } else {
+            return Err(String::from(
+                "usage: server [PORT] [--quiet] [--workers N] [--static FOLDER]",
+            ));
+        }
     }
-    Ok(port)
+    Ok(options)
+}
+
+/// A token from `RATTLE_HTTP_TOKEN`, or 32 random hex digits.
+fn token() -> Result<String, String> {
+    if let Ok(token) = std::env::var("RATTLE_HTTP_TOKEN") {
+        if token.len() < 16 {
+            return Err(String::from("RATTLE_HTTP_TOKEN needs at least 16 characters"));
+        }
+        return Ok(token);
+    }
+    let mut bytes = [0u8; 16];
+    let mut file = match std::fs::File::open("/dev/urandom") {
+        Ok(file) => file,
+        Err(error) => return Err(format!("cannot open /dev/urandom: {}", error)),
+    };
+    if let Err(error) = std::io::Read::read_exact(&mut file, &mut bytes) {
+        return Err(format!("cannot read /dev/urandom: {}", error));
+    }
+    let digits = b"0123456789abcdef";
+    let mut text = String::with_capacity(32);
+    for byte in bytes.iter() {
+        text.push(digits[(byte >> 4) as usize] as char);
+        text.push(digits[(byte & 0xf) as usize] as char);
+    }
+    Ok(text)
+}
+
+/// The note's text from a JSON body, or the response that explains why not.
+fn note_text(request: &Request) -> Result<String, Response> {
+    let body = request.json()?;
+    let text = match body.get("text").and_then(|value: &Value| value.as_str()) {
+        Some(text) => text,
+        None => return Err(Response::error(422, "expected {\"text\": \"...\"}")),
+    };
+    if text.trim().is_empty() {
+        return Err(Response::error(422, "text is empty"));
+    }
+    if text.chars().count() > MAX_NOTE_CHARS {
+        return Err(Response::error(422, "text is too long"));
+    }
+    Ok(String::from(text))
+}
+
+fn note_id(request: &Request) -> Option<u64> {
+    request.param("id").and_then(|id: &str| id.parse::<u64>().ok())
+}
+
+/// Builds the app. Separate from `main` so tests can drive it.
+fn app(token: String, folder: Option<&str>) -> App {
+    let notes = Arc::new(Mutex::new(Notes {
+        items: Vec::new(),
+        next_id: 1,
+    }));
+    let mut app = App::new();
+
+    app.get("/health", |_request: &Request| {
+        Response::json_text(200, "{\"status\":\"ok\"}")
+    });
+    app.get("/plaintext", |_request: &Request| Response::text(200, "Hello, World!"));
+    app.get("/json", |_request: &Request| {
+        Response::json(200, &json::object().with("message", "Hello, World!"))
+    });
+    app.get("/hello/:name", |request: &Request| {
+        let name = request.param("name").unwrap_or("world");
+        Response::json(200, &json::object().with("hello", name))
+    });
+
+    app.get("/echo", |request: &Request| {
+        let mut pairs = json::object();
+        for (name, value) in request.query_pairs() {
+            pairs.insert(&name, value);
+        }
+        Response::json(
+            200,
+            &json::object().with("query", request.query.as_str()).with("pairs", pairs),
+        )
+    });
+    app.post("/echo", |request: &Request| {
+        let text = match request.body_text() {
+            Some(text) => text,
+            None => return Response::error(415, "body must be UTF-8 text"),
+        };
+        let body = json::object()
+            .with("length", request.body.len())
+            .with("content_type", request.header("content-type"))
+            .with("body", text);
+        Response::json(200, &body)
+    });
+
+    // Writes need the token. Reads are open, since the server only listens
+    // on loopback and refuses other hosts.
+    app.before(move |request: &Request| {
+        if request.path.starts_with("/notes") && !request.method.is_safe() {
+            return request.require_bearer(&token);
+        }
+        None
+    });
+
+    let store = notes.clone();
+    app.get("/notes", move |request: &Request| {
+        let filter = request.query_param("q");
+        let notes = match store.lock() {
+            Ok(notes) => notes,
+            Err(_) => return Response::error(500, "store unavailable"),
+        };
+        let mut list = json::array();
+        for note in notes.items.iter() {
+            let keep = match &filter {
+                Some(text) => note.text.contains(text.as_str()),
+                None => true,
+            };
+            if keep {
+                list.push(Notes::to_json(note));
+            }
+        }
+        Response::json(200, &json::object().with("notes", list))
+    });
+
+    let store = notes.clone();
+    app.post("/notes", move |request: &Request| {
+        let text = match note_text(request) {
+            Ok(text) => text,
+            Err(response) => return response,
+        };
+        let mut notes = match store.lock() {
+            Ok(notes) => notes,
+            Err(_) => return Response::error(500, "store unavailable"),
+        };
+        if notes.items.len() >= MAX_NOTES {
+            return Response::error(507, "too many notes");
+        }
+        let id = notes.next_id;
+        notes.next_id += 1;
+        let note = Note { id, text };
+        let body = Notes::to_json(&note);
+        notes.items.push(note);
+        Response::json(201, &body).with_header("Location", &format!("/notes/{}", id))
+    });
+
+    let store = notes.clone();
+    app.get("/notes/:id", move |request: &Request| {
+        let id = match note_id(request) {
+            Some(id) => id,
+            None => return Response::error(404, "no such note"),
+        };
+        let notes = match store.lock() {
+            Ok(notes) => notes,
+            Err(_) => return Response::error(500, "store unavailable"),
+        };
+        for note in notes.items.iter() {
+            if note.id == id {
+                return Response::json(200, &Notes::to_json(note));
+            }
+        }
+        Response::error(404, "no such note")
+    });
+
+    let store = notes.clone();
+    app.put("/notes/:id", move |request: &Request| {
+        let id = match note_id(request) {
+            Some(id) => id,
+            None => return Response::error(404, "no such note"),
+        };
+        let text = match note_text(request) {
+            Ok(text) => text,
+            Err(response) => return response,
+        };
+        let mut notes = match store.lock() {
+            Ok(notes) => notes,
+            Err(_) => return Response::error(500, "store unavailable"),
+        };
+        for note in notes.items.iter_mut() {
+            if note.id == id {
+                note.text = text;
+                return Response::json(200, &Notes::to_json(note));
+            }
+        }
+        Response::error(404, "no such note")
+    });
+
+    let store = notes;
+    app.delete("/notes/:id", move |request: &Request| {
+        let id = match note_id(request) {
+            Some(id) => id,
+            None => return Response::error(404, "no such note"),
+        };
+        let mut notes = match store.lock() {
+            Ok(notes) => notes,
+            Err(_) => return Response::error(500, "store unavailable"),
+        };
+        let before = notes.items.len();
+        notes.items.retain(|note: &Note| note.id != id);
+        if notes.items.len() == before {
+            return Response::error(404, "no such note");
+        }
+        Response::no_content()
+    });
+
+    if let Some(folder) = folder {
+        app.files("/static", folder);
+    }
+
+    let mut index = String::from("rattle-http example\n");
+    for (pattern, methods) in app.routes() {
+        index.push_str(&format!("{} {}\n", methods, pattern));
+    }
+    app.get("/", move |_request: &Request| Response::text(200, &index));
+    app
 }
 
 fn main() {
-    let port = match port_from_args() {
-        Ok(port) => port,
+    let options = match parse_options() {
+        Ok(options) => options,
         Err(message) => {
             eprintln!("{}", message);
             std::process::exit(2);
         }
     };
-    let server = match Server::bind_loopback(port, Limits::default_limits()) {
-        Ok(server) => server,
-        Err(error) => {
-            eprintln!("cannot bind 127.0.0.1:{}: {}", port, error);
+    let token = match token() {
+        Ok(token) => token,
+        Err(message) => {
+            eprintln!("{}", message);
             std::process::exit(1);
         }
     };
-    match server.local_addr() {
-        Ok(address) => println!("listening on http://{}", address),
-        Err(_) => println!("listening on 127.0.0.1:{}", port),
+    if std::env::var("RATTLE_HTTP_TOKEN").is_err() {
+        eprintln!("write token: {}", token);
     }
-    let _ = std::io::stdout().flush();
-    server.serve(route);
+    let mut config = Config::default().port(options.port).access_log(!options.quiet);
+    if let Some(workers) = options.workers {
+        config = config.workers(workers);
+    }
+    let app = app(token, options.folder.as_deref());
+    if let Err(error) = app.serve(config) {
+        eprintln!("cannot serve on 127.0.0.1:{}: {}", options.port, error);
+        std::process::exit(1);
+    }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::Method;
+
+    fn call(app: &App, mut request: Request) -> (u16, Value) {
+        let response = app.dispatch(&mut request);
+        let text = String::from_utf8(response.body).ok().unwrap();
+        let value = if text.is_empty() {
+            Value::Null
+        } else {
+            json::parse(&text).unwrap_or(Value::String(text))
+        };
+        (response.status, value)
+    }
+
+    fn json_request(method: Method, path: &str, body: &str) -> Request {
+        Request::new(method, path)
+            .with_header("Content-Type", "application/json")
+            .with_header("Authorization", "Bearer secret-token-123456")
+            .with_body(body.as_bytes())
+    }
 
     #[test]
-    fn routes() {
-        let request = Request {
-            method: Method::Post,
-            path: String::from("/echo"),
-            query: String::new(),
-            headers: Vec::new(),
-            body: b"hi".to_vec(),
-        };
-        let response = route(&request);
-        assert!(response.status == 200);
-        assert!(response.body == b"{\"length\":2,\"content_type\":null,\"body\":\"hi\"}".to_vec());
-        let mut missing = request;
-        missing.path = String::from("/nope");
-        assert!(route(&missing).status == 404);
-        missing.path = String::from("/health");
-        assert!(route(&missing).status == 405);
-        missing.method = Method::Get;
-        missing.path = String::from("/echo");
-        missing.query = String::from("a=1");
-        assert!(route(&missing).body == b"{\"query\":\"a=1\"}".to_vec());
+    fn runs_the_notes_api() {
+        let app = app(String::from("secret-token-123456"), None);
+        let (status, _) = call(&app, Request::new(Method::Post, "/notes").with_body(b"{}"));
+        assert!(status == 401);
+        let (status, created) = call(&app, json_request(Method::Post, "/notes", "{\"text\":\"buy milk\"}"));
+        assert!(status == 201);
+        assert!(created.get("id").unwrap().as_i64() == Some(1));
+        let (status, _) = call(&app, json_request(Method::Post, "/notes", "{\"text\":\"  \"}"));
+        assert!(status == 422);
+        let (status, _) = call(&app, json_request(Method::Post, "/notes", "{\"text\":"));
+        assert!(status == 400);
+        let (status, _) = call(&app, json_request(Method::Put, "/notes/1", "{\"text\":\"buy oat milk\"}"));
+        assert!(status == 200);
+        let (status, one) = call(&app, Request::new(Method::Get, "/notes/1"));
+        assert!(status == 200);
+        assert!(one.get("text").unwrap().as_str() == Some("buy oat milk"));
+        let (_, found) = call(&app, Request::new(Method::Get, "/notes?q=oat"));
+        assert!(found.get("notes").unwrap().as_array().unwrap().len() == 1);
+        let (_, missing) = call(&app, Request::new(Method::Get, "/notes?q=bread"));
+        assert!(missing.get("notes").unwrap().as_array().unwrap().is_empty());
+        let (status, _) = call(&app, json_request(Method::Delete, "/notes/1", ""));
+        assert!(status == 204);
+        let (status, _) = call(&app, Request::new(Method::Get, "/notes/1"));
+        assert!(status == 404);
+        let (status, _) = call(&app, Request::new(Method::Get, "/notes/x"));
+        assert!(status == 404);
+    }
+
+    #[test]
+    fn echoes() {
+        let app = app(String::from("secret-token-123456"), None);
+        let (status, value) = call(&app, Request::new(Method::Get, "/echo?a=1&b=two+words"));
+        assert!(status == 200);
+        assert!(value.get("query").unwrap().as_str() == Some("a=1&b=two+words"));
+        assert!(value.get("pairs").unwrap().get("b").unwrap().as_str() == Some("two words"));
+        let (status, value) = call(&app, Request::new(Method::Post, "/echo").with_body(b"hi"));
+        assert!(status == 200);
+        assert!(value.to_json() == "{\"length\":2,\"content_type\":null,\"body\":\"hi\"}");
+        let (status, _) = call(&app, Request::new(Method::Post, "/echo").with_body(b"\xff"));
+        assert!(status == 415);
+        let (status, value) = call(&app, Request::new(Method::Get, "/json"));
+        assert!(status == 200);
+        assert!(value.to_json() == "{\"message\":\"Hello, World!\"}");
     }
 }

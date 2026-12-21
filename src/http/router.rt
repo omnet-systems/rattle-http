@@ -1,0 +1,327 @@
+//! Routes from a method and a path pattern to a handler.
+//!
+//! A pattern is a path whose segments are literal text, `:name` for one
+//! segment, or a final `*name` for the rest of the path. When several
+//! patterns match, the one with the most literal segments leftmost wins, so
+//! `/notes/new` beats `/notes/:id`, which beats `/notes/*rest`.
+
+use super::encoding::percent_decode;
+use super::method::Method;
+use super::request::Request;
+use super::response::Response;
+
+/// A handler takes a request and returns its response. It may capture
+/// shared state, such as an `Arc<Mutex<..>>`, and is called from several
+/// threads at once.
+pub type Handler = Box<dyn Fn(&Request) -> Response + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Segment {
+    Literal(String),
+    Param(String),
+    Rest(String),
+}
+
+struct Route {
+    pattern: String,
+    segments: Vec<Segment>,
+    handlers: Vec<(Method, Handler)>,
+}
+
+/// What routing found for a request.
+pub enum Found<'a> {
+    Handler(&'a Handler, Vec<(String, String)>),
+    /// The path matched, but not for this method. Holds the `Allow` value.
+    WrongMethod(String),
+    /// `OPTIONS` on a known path. Holds the `Allow` value.
+    Options(String),
+    NotFound,
+    /// The path doesn't decode, or has `.` or `..` segments.
+    BadPath,
+}
+
+pub struct Router {
+    routes: Vec<Route>,
+}
+
+impl Router {
+    pub fn new() -> Router {
+        Router { routes: Vec::new() }
+    }
+
+    /// Adds a route. Panics, at startup, on a malformed pattern, such as one
+    /// that doesn't start with `/` or has `*` before its end, or on a second
+    /// handler for the same method and pattern.
+    pub fn add(&mut self, method: Method, pattern: &str, handler: Handler) {
+        if method == Method::Other {
+            panic!("routes need a concrete method");
+        }
+        let segments = match parse_pattern(pattern) {
+            Ok(segments) => segments,
+            Err(why) => panic!("bad route pattern {:?}: {}", pattern, why),
+        };
+        for route in self.routes.iter_mut() {
+            if route.segments == segments {
+                for (existing, _) in route.handlers.iter() {
+                    if *existing == method {
+                        panic!("{} {} is routed twice", method.as_str(), pattern);
+                    }
+                }
+                route.handlers.push((method, handler));
+                return;
+            }
+        }
+        self.routes.push(Route {
+            pattern: String::from(pattern),
+            segments,
+            handlers: vec![(method, handler)],
+        });
+    }
+
+    /// The patterns routed so far, with their methods.
+    pub fn describe(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for route in self.routes.iter() {
+            out.push((route.pattern.clone(), allow_list(route)));
+        }
+        out
+    }
+
+    pub fn find(&self, method: Method, raw_path: &str) -> Found<'_> {
+        let segments = match split_path(raw_path) {
+            Some(segments) => segments,
+            None => return Found::BadPath,
+        };
+        let mut best: Option<(&Route, Vec<(String, String)>, Vec<u8>)> = None;
+        for route in self.routes.iter() {
+            if let Some((params, score)) = match_route(&route.segments, &segments) {
+                let better = match &best {
+                    Some((_, _, best_score)) => score > *best_score,
+                    None => true,
+                };
+                if better {
+                    best = Some((route, params, score));
+                }
+            }
+        }
+        let (route, params) = match best {
+            Some((route, params, _)) => (route, params),
+            None => return Found::NotFound,
+        };
+        for (routed, handler) in route.handlers.iter() {
+            if *routed == method {
+                return Found::Handler(handler, params);
+            }
+        }
+        if method == Method::Head {
+            for (routed, handler) in route.handlers.iter() {
+                if *routed == Method::Get {
+                    return Found::Handler(handler, params);
+                }
+            }
+        }
+        if method == Method::Options {
+            return Found::Options(allow_list(route));
+        }
+        Found::WrongMethod(allow_list(route))
+    }
+}
+
+/// The `Allow` value for a route: its methods, plus HEAD with GET, and
+/// OPTIONS.
+fn allow_list(route: &Route) -> String {
+    let order = [
+        Method::Get,
+        Method::Head,
+        Method::Post,
+        Method::Put,
+        Method::Patch,
+        Method::Delete,
+        Method::Options,
+    ];
+    let mut names: Vec<&str> = Vec::new();
+    for method in order.iter() {
+        let routed = route.handlers.iter().any(|pair: &(Method, Handler)| pair.0 == *method);
+        let implied = match method {
+            Method::Head => route.handlers.iter().any(|pair: &(Method, Handler)| pair.0 == Method::Get),
+            Method::Options => true,
+            _ => false,
+        };
+        if routed || implied {
+            names.push(method.as_str());
+        }
+    }
+    names.join(", ")
+}
+
+fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, &'static str> {
+    if !pattern.starts_with('/') {
+        return Err("it must start with /");
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    if pattern == "/" {
+        return Ok(segments);
+    }
+    let pieces: Vec<&str> = pattern[1..].split('/').collect();
+    let count = pieces.len();
+    let mut i = 0usize;
+    while i < count {
+        let piece = pieces[i];
+        if piece.starts_with(':') {
+            let name = &piece[1..];
+            if name.is_empty() {
+                return Err("a parameter needs a name");
+            }
+            segments.push(Segment::Param(String::from(name)));
+        } else if piece.starts_with('*') {
+            if i + 1 != count {
+                return Err("* may only end a pattern");
+            }
+            let name = &piece[1..];
+            if name.is_empty() {
+                return Err("a wildcard needs a name");
+            }
+            segments.push(Segment::Rest(String::from(name)));
+        } else {
+            if piece == "." || piece == ".." {
+                return Err("dot segments can't be routed");
+            }
+            let decoded = match percent_decode(piece, false) {
+                Some(decoded) => decoded,
+                None => return Err("bad percent escape"),
+            };
+            segments.push(Segment::Literal(decoded));
+        }
+        i += 1;
+    }
+    Ok(segments)
+}
+
+/// Splits a raw path into decoded segments. `None` if one doesn't decode, or
+/// is `.` or `..` before or after decoding, or holds a NUL.
+pub fn split_path(raw_path: &str) -> Option<Vec<String>> {
+    let mut segments: Vec<String> = Vec::new();
+    if raw_path == "/" || raw_path == "*" {
+        return Some(segments);
+    }
+    if !raw_path.starts_with('/') {
+        return None;
+    }
+    for piece in raw_path[1..].split('/') {
+        let decoded = percent_decode(piece, false)?;
+        if decoded == "." || decoded == ".." || decoded.contains('\0') {
+            return None;
+        }
+        segments.push(decoded);
+    }
+    Some(segments)
+}
+
+/// The parameters and a score, if `pattern` matches `path`. Scores compare
+/// segment by segment: 3 for literal text, 2 for a parameter, 1 for a rest.
+fn match_route(pattern: &[Segment], path: &[String]) -> Option<(Vec<(String, String)>, Vec<u8>)> {
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut score: Vec<u8> = Vec::with_capacity(pattern.len());
+    let mut i = 0usize;
+    while i < pattern.len() {
+        match &pattern[i] {
+            Segment::Literal(text) => {
+                if i >= path.len() || path[i] != *text {
+                    return None;
+                }
+                score.push(3);
+            }
+            Segment::Param(name) => {
+                if i >= path.len() || path[i].is_empty() {
+                    return None;
+                }
+                params.push((name.clone(), path[i].clone()));
+                score.push(2);
+            }
+            Segment::Rest(name) => {
+                let rest = if i < path.len() { path[i..].join("/") } else { String::new() };
+                params.push((name.clone(), rest));
+                score.push(1);
+                return Some((params, score));
+            }
+        }
+        i += 1;
+    }
+    if path.len() != pattern.len() {
+        return None;
+    }
+    Some((params, score))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handler(tag: &'static str) -> Handler {
+        Box::new(move |_request: &Request| Response::text(200, tag))
+    }
+
+    fn body_of(router: &Router, method: Method, path: &str) -> Option<String> {
+        match router.find(method, path) {
+            Found::Handler(handler, params) => {
+                let mut request = Request::new(method, path);
+                request.params = params;
+                let response = handler(&request);
+                let mut text = String::from_utf8(response.body).ok().unwrap();
+                for (name, value) in request.params.iter() {
+                    text.push_str(&format!(" {}={}", name, value));
+                }
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn prefers_specific_routes() {
+        let mut router = Router::new();
+        router.add(Method::Get, "/", handler("root"));
+        router.add(Method::Get, "/notes/:id", handler("note"));
+        router.add(Method::Get, "/notes/new", handler("new"));
+        router.add(Method::Get, "/files/*path", handler("files"));
+        router.add(Method::Delete, "/notes/:id", handler("delete"));
+        assert!(body_of(&router, Method::Get, "/") == Some(String::from("root")));
+        assert!(body_of(&router, Method::Get, "/notes/new") == Some(String::from("new")));
+        assert!(body_of(&router, Method::Get, "/notes/a%20b") == Some(String::from("note id=a b")));
+        assert!(body_of(&router, Method::Head, "/notes/7") == Some(String::from("note id=7")));
+        assert!(body_of(&router, Method::Delete, "/notes/7") == Some(String::from("delete id=7")));
+        assert!(body_of(&router, Method::Get, "/files/a/b.txt") == Some(String::from("files path=a/b.txt")));
+        assert!(body_of(&router, Method::Get, "/files") == Some(String::from("files path=")));
+        assert!(body_of(&router, Method::Get, "/notes/") == None);
+        assert!(body_of(&router, Method::Get, "/notes/7/x") == None);
+    }
+
+    #[test]
+    fn reports_methods_and_bad_paths() {
+        let mut router = Router::new();
+        router.add(Method::Get, "/a", handler("a"));
+        router.add(Method::Post, "/a", handler("a"));
+        match router.find(Method::Put, "/a") {
+            Found::WrongMethod(allow) => assert!(allow == "GET, HEAD, POST, OPTIONS"),
+            _ => assert!(false),
+        }
+        match router.find(Method::Options, "/a") {
+            Found::Options(allow) => assert!(allow == "GET, HEAD, POST, OPTIONS"),
+            _ => assert!(false),
+        }
+        assert!(matches!(router.find(Method::Get, "/b"), Found::NotFound));
+        assert!(matches!(router.find(Method::Get, "/a/../a"), Found::BadPath));
+        assert!(matches!(router.find(Method::Get, "/%2e%2e/a"), Found::BadPath));
+        assert!(matches!(router.find(Method::Get, "/%zz"), Found::BadPath));
+        assert!(matches!(router.find(Method::Get, "/a%00"), Found::BadPath));
+    }
+
+    #[test]
+    fn refuses_bad_patterns() {
+        assert!(parse_pattern("a").is_err());
+        assert!(parse_pattern("/*rest/more").is_err());
+        assert!(parse_pattern("/:").is_err());
+        assert!(parse_pattern("/../a").is_err());
+        assert!(parse_pattern("/a/:b/*c").is_ok());
+    }
+}

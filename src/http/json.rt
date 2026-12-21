@@ -1,0 +1,667 @@
+//! A strict JSON (RFC 8259) value, parser and writer.
+//!
+//! The parser takes untrusted input: it bounds nesting depth, refuses lone
+//! surrogates and numbers out of range, and never panics. Duplicate keys are
+//! kept in order, and `get` returns the first.
+
+use std::fmt;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    /// A number with no fraction or exponent that fits in an `i64`.
+    Int(i64),
+    Float(f64),
+    String(String),
+    Array(Vec<Value>),
+    /// Members in document order.
+    Object(Vec<(String, Value)>),
+}
+
+/// Deepest nesting of arrays and objects that `parse` accepts.
+pub const MAX_DEPTH: usize = 64;
+
+/// Why a document was refused, with the byte offset where it went wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    pub offset: usize,
+    pub message: &'static str,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at byte {}", self.message, self.offset)
+    }
+}
+
+/// An empty object, to fill in with `with`.
+pub fn object() -> Value {
+    Value::Object(Vec::new())
+}
+
+/// An empty array, to fill in with `push`.
+pub fn array() -> Value {
+    Value::Array(Vec::new())
+}
+
+pub fn parse(text: &str) -> Result<Value, ParseError> {
+    let mut parser = Parser {
+        bytes: text.as_bytes(),
+        at: 0,
+    };
+    parser.skip_space();
+    let value = parser.value(0)?;
+    parser.skip_space();
+    if parser.at != parser.bytes.len() {
+        return Err(parser.fail("trailing characters"));
+    }
+    Ok(value)
+}
+
+impl Value {
+    /// Adds a member to an object and returns it. On anything else it does
+    /// nothing.
+    pub fn with<V: Into<Value>>(mut self, key: &str, value: V) -> Value {
+        if let Value::Object(members) = &mut self {
+            members.push((String::from(key), value.into()));
+        }
+        self
+    }
+
+    /// Adds a member to an object in place. On anything else it does nothing.
+    pub fn insert<V: Into<Value>>(&mut self, key: &str, value: V) {
+        if let Value::Object(members) = self {
+            for member in members.iter_mut() {
+                if member.0 == key {
+                    member.1 = value.into();
+                    return;
+                }
+            }
+            members.push((String::from(key), value.into()));
+        }
+    }
+
+    /// Appends to an array. On anything else it does nothing.
+    pub fn push<V: Into<Value>>(&mut self, value: V) {
+        if let Value::Array(items) = self {
+            items.push(value.into());
+        }
+    }
+
+    /// The first member of that name, if this is an object.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Object(members) => {
+                for (name, value) in members.iter() {
+                    if name == key {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn at(&self, index: usize) -> Option<&Value> {
+        match self {
+            Value::Array(items) => items.get(index),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(value) => Some(*value as f64),
+            Value::Float(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        match self {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&Vec<(String, Value)>> {
+        match self {
+            Value::Object(members) => Some(members),
+            _ => None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        match self {
+            Value::Null => true,
+            _ => false,
+        }
+    }
+
+    /// The compact JSON text of this value.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+
+    /// Appends the compact JSON text of this value to `out`.
+    pub fn write_to(&self, out: &mut String) {
+        match self {
+            Value::Null => out.push_str("null"),
+            Value::Bool(true) => out.push_str("true"),
+            Value::Bool(false) => out.push_str("false"),
+            Value::Int(value) => out.push_str(&value.to_string()),
+            Value::Float(value) => {
+                if value.is_finite() {
+                    let text = value.to_string();
+                    out.push_str(&text);
+                    // `1` would read back as an integer.
+                    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+                        out.push_str(".0");
+                    }
+                } else {
+                    // JSON has no NaN or infinity.
+                    out.push_str("null");
+                }
+            }
+            Value::String(text) => write_string(out, text),
+            Value::Array(items) => {
+                out.push('[');
+                let mut first = true;
+                for item in items.iter() {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    item.write_to(out);
+                }
+                out.push(']');
+            }
+            Value::Object(members) => {
+                out.push('{');
+                let mut first = true;
+                for (name, value) in members.iter() {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    write_string(out, name);
+                    out.push(':');
+                    value.write_to(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_json())
+    }
+}
+
+impl From<bool> for Value {
+    fn from(value: bool) -> Value {
+        Value::Bool(value)
+    }
+}
+
+impl From<i32> for Value {
+    fn from(value: i32) -> Value {
+        Value::Int(value as i64)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(value: i64) -> Value {
+        Value::Int(value)
+    }
+}
+
+impl From<u32> for Value {
+    fn from(value: u32) -> Value {
+        Value::Int(value as i64)
+    }
+}
+
+impl From<u64> for Value {
+    fn from(value: u64) -> Value {
+        if value <= i64::MAX as u64 {
+            Value::Int(value as i64)
+        } else {
+            Value::Float(value as f64)
+        }
+    }
+}
+
+impl From<usize> for Value {
+    fn from(value: usize) -> Value {
+        Value::from(value as u64)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(value: f64) -> Value {
+        Value::Float(value)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(value: &str) -> Value {
+        Value::String(String::from(value))
+    }
+}
+
+impl From<String> for Value {
+    fn from(value: String) -> Value {
+        Value::String(value)
+    }
+}
+
+impl From<&String> for Value {
+    fn from(value: &String) -> Value {
+        Value::String(value.clone())
+    }
+}
+
+impl From<Vec<Value>> for Value {
+    fn from(items: Vec<Value>) -> Value {
+        Value::Array(items)
+    }
+}
+
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(value: Option<T>) -> Value {
+        match value {
+            Some(value) => value.into(),
+            None => Value::Null,
+        }
+    }
+}
+
+/// Appends `text` as a quoted JSON string. It escapes `<`, `>` and `&` too,
+/// so the result is safe inside an HTML `<script>`, and U+2028 and U+2029,
+/// which old JavaScript can't hold in a string.
+pub fn write_string(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                let code = c as u32;
+                out.push_str("\\u00");
+                out.push(hex_digit(code >> 4));
+                out.push(hex_digit(code & 0xf));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn hex_digit(value: u32) -> char {
+    let digits = b"0123456789abcdef";
+    digits[(value & 0xf) as usize] as char
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn fail(&self, message: &'static str) -> ParseError {
+        ParseError {
+            offset: self.at,
+            message,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(byte) = self.peek() {
+            if byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r' {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn literal(&mut self, word: &'static [u8], value: Value) -> Result<Value, ParseError> {
+        let end = self.at + word.len();
+        if end <= self.bytes.len() && &self.bytes[self.at..end] == word {
+            self.at = end;
+            Ok(value)
+        } else {
+            Err(self.fail("unknown literal"))
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value, ParseError> {
+        match self.peek() {
+            None => Err(self.fail("unexpected end")),
+            Some(b'n') => self.literal(b"null", Value::Null),
+            Some(b't') => self.literal(b"true", Value::Bool(true)),
+            Some(b'f') => self.literal(b"false", Value::Bool(false)),
+            Some(b'"') => Ok(Value::String(self.string()?)),
+            Some(b'[') => self.array(depth),
+            Some(b'{') => self.object(depth),
+            Some(byte) => {
+                if byte == b'-' || byte.is_ascii_digit() {
+                    self.number()
+                } else {
+                    Err(self.fail("unexpected character"))
+                }
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Value, ParseError> {
+        if depth >= MAX_DEPTH {
+            return Err(self.fail("nested too deeply"));
+        }
+        self.at += 1;
+        let mut items: Vec<Value> = Vec::new();
+        self.skip_space();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Ok(Value::Array(items));
+        }
+        loop {
+            self.skip_space();
+            items.push(self.value(depth + 1)?);
+            self.skip_space();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b']') => {
+                    self.at += 1;
+                    return Ok(Value::Array(items));
+                }
+                _ => return Err(self.fail("expected ',' or ']'")),
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Value, ParseError> {
+        if depth >= MAX_DEPTH {
+            return Err(self.fail("nested too deeply"));
+        }
+        self.at += 1;
+        let mut members: Vec<(String, Value)> = Vec::new();
+        self.skip_space();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(Value::Object(members));
+        }
+        loop {
+            self.skip_space();
+            if self.peek() != Some(b'"') {
+                return Err(self.fail("expected a member name"));
+            }
+            let name = self.string()?;
+            self.skip_space();
+            if self.peek() != Some(b':') {
+                return Err(self.fail("expected ':'"));
+            }
+            self.at += 1;
+            self.skip_space();
+            let value = self.value(depth + 1)?;
+            members.push((name, value));
+            self.skip_space();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b'}') => {
+                    self.at += 1;
+                    return Ok(Value::Object(members));
+                }
+                _ => return Err(self.fail("expected ',' or '}'")),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, ParseError> {
+        if self.bytes.len() - self.at < 4 {
+            return Err(self.fail("short \\u escape"));
+        }
+        let mut code = 0u32;
+        let mut i = 0usize;
+        while i < 4 {
+            let digit = match super::encoding::hex_value(self.bytes[self.at + i]) {
+                Some(digit) => digit,
+                None => return Err(self.fail("bad \\u escape")),
+            };
+            code = code * 16 + digit as u32;
+            i += 1;
+        }
+        self.at += 4;
+        Ok(code)
+    }
+
+    fn string(&mut self) -> Result<String, ParseError> {
+        // At the opening quote.
+        self.at += 1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let byte = match self.peek() {
+                Some(byte) => byte,
+                None => return Err(self.fail("unterminated string")),
+            };
+            if byte == b'"' {
+                self.at += 1;
+                break;
+            }
+            if byte < 0x20 {
+                return Err(self.fail("control character in string"));
+            }
+            if byte != b'\\' {
+                out.push(byte);
+                self.at += 1;
+                continue;
+            }
+            self.at += 1;
+            let escape = match self.peek() {
+                Some(escape) => escape,
+                None => return Err(self.fail("unterminated escape")),
+            };
+            self.at += 1;
+            match escape {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(8),
+                b'f' => out.push(12),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    let mut code = self.hex4()?;
+                    if (0xdc00..0xe000).contains(&code) {
+                        return Err(self.fail("lone low surrogate"));
+                    }
+                    if (0xd800..0xdc00).contains(&code) {
+                        if self.bytes.len() - self.at < 2
+                            || self.bytes[self.at] != b'\\'
+                            || self.bytes[self.at + 1] != b'u'
+                        {
+                            return Err(self.fail("lone high surrogate"));
+                        }
+                        self.at += 2;
+                        let low = self.hex4()?;
+                        if !(0xdc00..0xe000).contains(&low) {
+                            return Err(self.fail("bad surrogate pair"));
+                        }
+                        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    let c = match char::from_u32(code) {
+                        Some(c) => c,
+                        None => return Err(self.fail("bad code point")),
+                    };
+                    let mut buffer = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+                }
+                _ => return Err(self.fail("unknown escape")),
+            }
+        }
+        // The input was a `&str` and escapes add whole characters, so this
+        // holds; check anyway rather than assume.
+        match String::from_utf8(out) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(self.fail("string is not UTF-8")),
+        }
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.at;
+        while let Some(byte) = self.peek() {
+            if byte.is_ascii_digit() {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        self.at - start
+    }
+
+    fn number(&mut self) -> Result<Value, ParseError> {
+        let start = self.at;
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.at += 1,
+            Some(byte) if byte.is_ascii_digit() => {
+                self.digits();
+            }
+            _ => return Err(self.fail("bad number")),
+        }
+        let mut integral = true;
+        if self.peek() == Some(b'.') {
+            integral = false;
+            self.at += 1;
+            if self.digits() == 0 {
+                return Err(self.fail("bad fraction"));
+            }
+        }
+        if let Some(b'e') | Some(b'E') = self.peek() {
+            integral = false;
+            self.at += 1;
+            if let Some(b'+') | Some(b'-') = self.peek() {
+                self.at += 1;
+            }
+            if self.digits() == 0 {
+                return Err(self.fail("bad exponent"));
+            }
+        }
+        let text = match std::str::from_utf8(&self.bytes[start..self.at]) {
+            Ok(text) => text,
+            Err(_) => return Err(self.fail("bad number")),
+        };
+        if integral {
+            if let Ok(value) = text.parse::<i64>() {
+                return Ok(Value::Int(value));
+            }
+        }
+        match text.parse::<f64>() {
+            Ok(value) => {
+                if value.is_finite() {
+                    Ok(Value::Float(value))
+                } else {
+                    Err(self.fail("number out of range"))
+                }
+            }
+            Err(_) => Err(self.fail("bad number")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_documents() {
+        let value = parse(" {\"a\": [1, -2.5, true, null], \"b\": \"x\\u00e9\\ud83d\\ude00\"} ")
+            .ok()
+            .unwrap();
+        assert!(value.get("a").unwrap().at(0) == Some(&Value::Int(1)));
+        assert!(value.get("a").unwrap().at(1) == Some(&Value::Float(-2.5)));
+        assert!(value.get("b").unwrap().as_str() == Some("x\u{e9}\u{1f600}"));
+        assert!(parse("9223372036854775808").ok() == Some(Value::Float(9223372036854775808.0)));
+        assert!(parse("-0").ok() == Some(Value::Int(0)));
+    }
+
+    #[test]
+    fn refuses_bad_documents() {
+        let bad = [
+            "", " ", "{", "[1,]", "{\"a\":}", "01", "1.", ".5", "-", "1e", "+1", "tru",
+            "\"\\ud800\"", "\"\\udc00\"", "\"\\x\"", "\"a\nb\"", "[1] 2", "{\"a\" 1}",
+            "NaN", "1e999", "{1:2}", "\"\\u12\"",
+        ];
+        for text in bad.iter() {
+            assert!(parse(text).is_err());
+        }
+    }
+
+    #[test]
+    fn bounds_depth() {
+        let deep = "[".repeat(MAX_DEPTH) + &"]".repeat(MAX_DEPTH);
+        assert!(parse(&deep).is_ok());
+        let deeper = "[".repeat(MAX_DEPTH + 1) + &"]".repeat(MAX_DEPTH + 1);
+        assert!(parse(&deeper).is_err());
+        assert!(parse(&"[".repeat(100_000)).is_err());
+    }
+
+    #[test]
+    fn writes_documents() {
+        let mut value = object().with("n", 3).with("s", "<a&\"b\">\u{2028}").with("f", 1.0f64);
+        value.insert("n", 4);
+        let mut list = array();
+        list.push(Value::Null);
+        list.push(false);
+        value.insert("l", list);
+        let text = value.to_json();
+        assert!(
+            text == "{\"n\":4,\"s\":\"\\u003ca\\u0026\\\"b\\\"\\u003e\\u2028\",\"f\":1.0,\"l\":[null,false]}"
+        );
+        assert!(parse(&text).ok() == Some(value));
+        assert!(Value::Float(f64::NAN).to_json() == "null");
+    }
+}

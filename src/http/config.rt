@@ -1,0 +1,185 @@
+//! Server settings. Every limit has a safe default, and each can be changed
+//! with a builder method.
+
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct Config {
+    /// TCP port on 127.0.0.1. Zero lets the system pick a free one.
+    pub port: u16,
+    /// Worker threads, each serving one connection at a time.
+    pub workers: usize,
+    /// Accepted connections that may wait for a worker. Beyond that, a new
+    /// connection gets 503 at once.
+    pub backlog: usize,
+    /// Most bytes in the request line and headers, with the blank line.
+    pub max_head: usize,
+    /// Most header lines.
+    pub max_headers: usize,
+    /// Most bytes in a decoded body.
+    pub max_body: usize,
+    /// Most query or form pairs that `Request` decodes.
+    pub max_pairs: usize,
+    /// Longest wait for a request's head and body once its first byte came.
+    pub request_timeout: Duration,
+    /// Longest wait between two requests on one connection.
+    pub idle_timeout: Duration,
+    /// Longest wait for each write.
+    pub write_timeout: Duration,
+    /// Most requests on one connection before it's closed.
+    pub max_requests_per_connection: usize,
+    /// Host names that the `Host` header may name, without a port. This
+    /// defends a loopback server from DNS rebinding. An empty list allows any.
+    pub allowed_hosts: Vec<String>,
+    /// Whether to print one line per request to standard error.
+    pub access_log: bool,
+}
+
+impl Config {
+    pub fn new() -> Config {
+        Config::default()
+    }
+
+    pub fn port(mut self, port: u16) -> Config {
+        self.port = port;
+        self
+    }
+
+    pub fn workers(mut self, workers: usize) -> Config {
+        self.workers = if workers == 0 { 1 } else { workers };
+        self
+    }
+
+    pub fn backlog(mut self, backlog: usize) -> Config {
+        self.backlog = backlog;
+        self
+    }
+
+    pub fn max_head(mut self, bytes: usize) -> Config {
+        self.max_head = bytes;
+        self
+    }
+
+    pub fn max_headers(mut self, count: usize) -> Config {
+        self.max_headers = count;
+        self
+    }
+
+    pub fn max_body(mut self, bytes: usize) -> Config {
+        self.max_body = bytes;
+        self
+    }
+
+    pub fn request_timeout(mut self, timeout: Duration) -> Config {
+        self.request_timeout = timeout;
+        self
+    }
+
+    pub fn idle_timeout(mut self, timeout: Duration) -> Config {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    pub fn write_timeout(mut self, timeout: Duration) -> Config {
+        self.write_timeout = timeout;
+        self
+    }
+
+    pub fn max_requests_per_connection(mut self, count: usize) -> Config {
+        self.max_requests_per_connection = if count == 0 { 1 } else { count };
+        self
+    }
+
+    /// Adds a host name that `Host` may name, such as `myapp.localhost`.
+    pub fn allow_host(mut self, host: &str) -> Config {
+        self.allowed_hosts.push(host.to_ascii_lowercase());
+        self
+    }
+
+    /// Accepts any `Host`. Only do this behind a proxy that checks it.
+    pub fn allow_any_host(mut self) -> Config {
+        self.allowed_hosts.clear();
+        self
+    }
+
+    pub fn access_log(mut self, on: bool) -> Config {
+        self.access_log = on;
+        self
+    }
+
+    /// Whether `host`, the value of a `Host` header, names an allowed host.
+    pub fn host_allowed(&self, host: &str) -> bool {
+        if self.allowed_hosts.is_empty() {
+            return true;
+        }
+        let name = host_name(host);
+        for allowed in self.allowed_hosts.iter() {
+            if name.eq_ignore_ascii_case(allowed) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        let cores = match std::thread::available_parallelism() {
+            Ok(count) => count.get(),
+            Err(_) => 4,
+        };
+        let workers = if cores >= 32 { 64 } else { cores * 2 };
+        Config {
+            port: 8080,
+            workers: if workers < 4 { 4 } else { workers },
+            backlog: 1024,
+            max_head: 16 * 1024,
+            max_headers: 100,
+            max_body: 1024 * 1024,
+            max_pairs: 256,
+            request_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(10),
+            max_requests_per_connection: 10_000,
+            allowed_hosts: vec![
+                String::from("localhost"),
+                String::from("127.0.0.1"),
+                String::from("[::1]"),
+            ],
+            access_log: true,
+        }
+    }
+}
+
+/// The host part of a `Host` value, without its port. `[::1]:80` gives
+/// `[::1]`.
+pub fn host_name(host: &str) -> &str {
+    if host.starts_with('[') {
+        return match host.find(']') {
+            Some(end) => &host[..end + 1],
+            None => host,
+        };
+    }
+    match host.rfind(':') {
+        Some(colon) => &host[..colon],
+        None => host,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_hosts() {
+        let config = Config::default();
+        assert!(config.host_allowed("localhost:8080"));
+        assert!(config.host_allowed("LOCALHOST"));
+        assert!(config.host_allowed("127.0.0.1:1"));
+        assert!(config.host_allowed("[::1]:8080"));
+        assert!(!config.host_allowed("evil.example"));
+        assert!(!config.host_allowed("localhost.evil.example:80"));
+        assert!(Config::default().allow_any_host().host_allowed("evil.example"));
+        assert!(Config::default().allow_host("App.localhost").host_allowed("app.localhost:3000"));
+    }
+}

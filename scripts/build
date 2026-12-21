@@ -1,14 +1,30 @@
 #!/usr/bin/env bash
+# Builds build/server and runs the unit tests.
+#
+#   scripts/build rustc    # compatibility build with a stock rustc (default)
+#   scripts/build native   # the real Rattle compiler; needs RATTLE_ROOT
+#
+# The compatibility build copies src/ to build/compat/, renames each .rt to
+# .rs and drops the dialect attribute. It keeps the dialect's run-time rules:
+# arithmetic overflow is checked and a panic aborts the process. It doesn't
+# run Rattle or check any proofs.
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build
 case "${1:-rustc}" in
   native) scripts/native-build src/main.rt build/server ;;
   rustc)
-    tail -n +2 src/main.rt > build/main.rs
-    cp src/http.rt build/http.rs
-    rustc --edition 2021 --test build/main.rs -o build/unit
-    build/unit
-    rustc --edition 2021 build/main.rs -o build/server ;;
+    rm -rf build/compat
+    mkdir -p build/compat
+    (cd src && find . -name '*.rt' -print) | while read -r file; do
+      target="build/compat/${file%.rt}.rs"
+      mkdir -p "$(dirname "$target")"
+      grep -v '^#!\[dialect(Rust)\]$' "src/$file" > "$target"
+    done
+    flags=(--edition 2024 -C overflow-checks=on -A dead_code -A unused_imports)
+    rustc "${flags[@]}" -C opt-level=1 --test build/compat/main.rs -o build/unit
+    build/unit -q
+    rustc "${flags[@]}" -C opt-level=3 -C panic=abort -C codegen-units=1 \
+      build/compat/main.rs -o build/server ;;
   *) echo 'usage: scripts/build [rustc|native]' >&2; exit 2 ;;
 esac

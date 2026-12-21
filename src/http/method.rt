@@ -1,0 +1,61 @@
+//! Request methods.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+    /// A well-formed method that the framework doesn't route, such as `TRACE`
+    /// or `CONNECT`. Such a request gets 501 Not Implemented.
+    Other,
+}
+
+impl Method {
+    /// Methods are case-sensitive, so `get` is `Other`.
+    pub fn parse(text: &str) -> Method {
+        match text {
+            "GET" => Method::Get,
+            "HEAD" => Method::Head,
+            "POST" => Method::Post,
+            "PUT" => Method::Put,
+            "PATCH" => Method::Patch,
+            "DELETE" => Method::Delete,
+            "OPTIONS" => Method::Options,
+            _ => Method::Other,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+            Method::Options => "OPTIONS",
+            Method::Other => "OTHER",
+        }
+    }
+
+    /// Whether a request with this method may carry a body without
+    /// announcing it, as RFC 9112 asks of POST, PUT and PATCH.
+    pub fn needs_length(&self) -> bool {
+        match self {
+            Method::Post | Method::Put | Method::Patch => true,
+            _ => false,
+        }
+    }
+
+    /// Methods that don't change state, which CORS and caches treat as safe.
+    pub fn is_safe(&self) -> bool {
+        match self {
+            Method::Get | Method::Head | Method::Options => true,
+            _ => false,
+        }
+    }
+}

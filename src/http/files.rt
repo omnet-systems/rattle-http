@@ -1,0 +1,126 @@
+//! Serves files from one folder, and nothing outside it.
+
+use super::request::Request;
+use super::response::Response;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// Largest file served, since a file is read whole into memory.
+pub const MAX_FILE: u64 = 32 * 1024 * 1024;
+
+/// A folder of files to serve. `root` is canonical, so symbolic links inside
+/// it can't lead out.
+pub struct Files {
+    root: PathBuf,
+}
+
+impl Files {
+    pub fn new(folder: &str) -> std::io::Result<Files> {
+        let root = std::fs::canonicalize(folder)?;
+        if !std::fs::metadata(&root)?.is_dir() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "not a folder"));
+        }
+        Ok(Files { root })
+    }
+
+    /// Serves `relative`, a path that the router already decoded. Each part
+    /// must be a plain name: no empty parts, no hidden files, no backslashes.
+    pub fn serve(&self, request: &Request, relative: &str) -> Response {
+        let mut path = self.root.clone();
+        if !relative.is_empty() {
+            for part in relative.split('/') {
+                if part.is_empty() || part.starts_with('.') || part.contains('\\') || part.contains('\0') {
+                    return Response::error(404, "no such file");
+                }
+                path.push(part);
+            }
+        }
+        let resolved = match std::fs::canonicalize(&path) {
+            Ok(resolved) => resolved,
+            Err(_) => return Response::error(404, "no such file"),
+        };
+        if !resolved.starts_with(&self.root) {
+            return Response::error(404, "no such file");
+        }
+        let mut metadata = match std::fs::metadata(&resolved) {
+            Ok(metadata) => metadata,
+            Err(_) => return Response::error(404, "no such file"),
+        };
+        let mut file = resolved;
+        if metadata.is_dir() {
+            file.push("index.html");
+            metadata = match std::fs::metadata(&file) {
+                Ok(metadata) => metadata,
+                Err(_) => return Response::error(404, "no such file"),
+            };
+        }
+        if !metadata.is_file() {
+            return Response::error(404, "no such file");
+        }
+        if metadata.len() > MAX_FILE {
+            return Response::error(500, "file is too large to serve");
+        }
+        let modified = match metadata.modified() {
+            Ok(time) => match time.duration_since(UNIX_EPOCH) {
+                Ok(duration) => duration.as_secs(),
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        };
+        let tag = format!("\"{:x}-{:x}\"", metadata.len(), modified);
+        if let Some(wanted) = request.header("if-none-match") {
+            for candidate in wanted.split(',') {
+                let candidate = candidate.trim().trim_start_matches("W/");
+                if candidate == tag || candidate == "*" {
+                    return Response::new(304)
+                        .with_header("ETag", &tag)
+                        .with_header("Cache-Control", "no-cache");
+                }
+            }
+        }
+        let body = match std::fs::read(&file) {
+            Ok(body) => body,
+            Err(_) => return Response::error(404, "no such file"),
+        };
+        Response::bytes(200, content_type(&file), body)
+            .with_header("ETag", &tag)
+            .with_header("Cache-Control", "no-cache")
+    }
+}
+
+/// The media type for a file name's extension.
+pub fn content_type(path: &Path) -> &'static str {
+    let extension = match path.extension() {
+        Some(extension) => match extension.to_str() {
+            Some(text) => text.to_ascii_lowercase(),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
+    match extension.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" | "map" => "application/json",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}

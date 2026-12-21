@@ -1,0 +1,174 @@
+//! Cross-origin resource sharing. Off unless an app asks for it, so a
+//! browser on another origin can't read responses by default.
+
+use super::method::Method;
+use super::request::Request;
+use super::response::Response;
+
+#[derive(Clone)]
+pub struct Cors {
+    origins: Vec<String>,
+    any_origin: bool,
+    methods: String,
+    headers: String,
+    expose: String,
+    credentials: bool,
+    max_age: u32,
+}
+
+impl Cors {
+    /// Allows no origin yet. Add some with `allow_origin`.
+    pub fn new() -> Cors {
+        Cors {
+            origins: Vec::new(),
+            any_origin: false,
+            methods: String::from("GET, HEAD, POST, PUT, PATCH, DELETE"),
+            headers: String::from("Content-Type, Authorization"),
+            expose: String::new(),
+            credentials: false,
+            max_age: 600,
+        }
+    }
+
+    /// Allows one origin exactly, such as `http://localhost:3000`.
+    pub fn allow_origin(mut self, origin: &str) -> Cors {
+        self.origins.push(String::from(origin.trim_end_matches('/')));
+        self
+    }
+
+    /// Allows every origin, without credentials. Only for public, read-only
+    /// data.
+    pub fn allow_any_origin(mut self) -> Cors {
+        self.any_origin = true;
+        self
+    }
+
+    pub fn allow_methods(mut self, methods: &str) -> Cors {
+        self.methods = String::from(methods);
+        self
+    }
+
+    pub fn allow_headers(mut self, headers: &str) -> Cors {
+        self.headers = String::from(headers);
+        self
+    }
+
+    pub fn expose_headers(mut self, headers: &str) -> Cors {
+        self.expose = String::from(headers);
+        self
+    }
+
+    /// Lets the browser send cookies. Ignored with `allow_any_origin`.
+    pub fn allow_credentials(mut self) -> Cors {
+        self.credentials = true;
+        self
+    }
+
+    pub fn max_age(mut self, seconds: u32) -> Cors {
+        self.max_age = seconds;
+        self
+    }
+
+    fn allows(&self, origin: &str) -> bool {
+        if self.any_origin {
+            return true;
+        }
+        for allowed in self.origins.iter() {
+            if allowed == origin {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn allow_origin_value(&self, origin: &str) -> String {
+        // Never reflect an arbitrary origin: with credentials, that would let
+        // every site read signed-in responses.
+        if self.any_origin {
+            String::from("*")
+        } else {
+            String::from(origin)
+        }
+    }
+
+    /// A reply to a preflight request from an allowed origin, if this is one.
+    pub fn preflight(&self, request: &Request) -> Option<Response> {
+        if request.method != Method::Options {
+            return None;
+        }
+        let origin = request.header("origin")?;
+        let _wanted = request.header("access-control-request-method")?;
+        if !self.allows(origin) {
+            return Some(Response::error(403, "origin not allowed"));
+        }
+        let mut response = Response::no_content()
+            .with_header("Access-Control-Allow-Origin", &self.allow_origin_value(origin))
+            .with_header("Access-Control-Allow-Methods", &self.methods)
+            .with_header("Access-Control-Allow-Headers", &self.headers)
+            .with_header("Access-Control-Max-Age", &self.max_age.to_string())
+            .with_header("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+        if self.credentials && !self.any_origin {
+            response = response.with_header("Access-Control-Allow-Credentials", "true");
+        }
+        Some(response)
+    }
+
+    /// Adds the headers that let an allowed origin read `response`.
+    pub fn decorate(&self, request: &Request, response: &mut Response) {
+        let origin = match request.header("origin") {
+            Some(origin) => origin,
+            None => return,
+        };
+        if !self.allows(origin) || response.header("access-control-allow-origin").is_some() {
+            return;
+        }
+        let value = self.allow_origin_value(origin);
+        response.set_header("Access-Control-Allow-Origin", &value);
+        if value != "*" {
+            response.headers.push((String::from("Vary"), String::from("Origin")));
+        }
+        if self.credentials && !self.any_origin {
+            response.set_header("Access-Control-Allow-Credentials", "true");
+        }
+        if !self.expose.is_empty() {
+            response.set_header("Access-Control-Expose-Headers", &self.expose);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_preflight_for_allowed_origins() {
+        let cors = Cors::new().allow_origin("http://localhost:3000/").allow_credentials();
+        let good = Request::new(Method::Options, "/a")
+            .with_header("Origin", "http://localhost:3000")
+            .with_header("Access-Control-Request-Method", "POST");
+        let response = cors.preflight(&good).unwrap();
+        assert!(response.status == 204);
+        assert!(response.header("access-control-allow-origin") == Some("http://localhost:3000"));
+        assert!(response.header("access-control-allow-credentials") == Some("true"));
+        let evil = Request::new(Method::Options, "/a")
+            .with_header("Origin", "http://evil.example")
+            .with_header("Access-Control-Request-Method", "POST");
+        assert!(cors.preflight(&evil).unwrap().status == 403);
+        assert!(cors.preflight(&Request::new(Method::Options, "/a")).is_none());
+    }
+
+    #[test]
+    fn decorates_only_allowed_origins() {
+        let cors = Cors::new().allow_any_origin().allow_credentials();
+        let request = Request::new(Method::Get, "/").with_header("Origin", "http://x");
+        let mut response = Response::text(200, "hi");
+        cors.decorate(&request, &mut response);
+        assert!(response.header("access-control-allow-origin") == Some("*"));
+        assert!(response.header("access-control-allow-credentials") == None);
+
+        let strict = Cors::new().allow_origin("http://a");
+        let mut other = Response::text(200, "hi");
+        strict.decorate(&request, &mut other);
+        assert!(other.header("access-control-allow-origin") == None);
+    }
+}

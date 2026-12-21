@@ -1,0 +1,286 @@
+//! A parsed request, as a handler sees it.
+
+use super::encoding::{constant_time_eq, parse_pairs};
+use super::json::{self, Value};
+use super::method::Method;
+use super::response::Response;
+use std::net::SocketAddr;
+
+pub struct Request {
+    pub method: Method,
+    /// The path as sent, still percent-encoded, such as `/notes/a%20b`.
+    pub path: String,
+    /// What followed `?` in the target, still encoded, or nothing.
+    pub query: String,
+    /// 0 for HTTP/1.0 and 1 for HTTP/1.1.
+    pub minor_version: u8,
+    /// Header names in lowercase, with values trimmed, in the order sent.
+    pub headers: Vec<(String, String)>,
+    /// The body, with any chunked framing removed.
+    pub body: Vec<u8>,
+    /// Decoded route parameters, such as `id` for `/notes/:id`.
+    pub params: Vec<(String, String)>,
+    /// The client's address.
+    pub peer: Option<SocketAddr>,
+    /// A number unique to this request within the server's run, also sent
+    /// back as `X-Request-Id`.
+    pub id: u64,
+    /// Most query or form pairs to decode.
+    pub max_pairs: usize,
+}
+
+impl Request {
+    /// A request with no headers or body, for tests and tools.
+    pub fn new(method: Method, target: &str) -> Request {
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (String::from(path), String::from(query)),
+            None => (String::from(target), String::new()),
+        };
+        Request {
+            method,
+            path,
+            query,
+            minor_version: 1,
+            headers: Vec::new(),
+            body: Vec::new(),
+            params: Vec::new(),
+            peer: None,
+            id: 0,
+            max_pairs: 256,
+        }
+    }
+
+    /// Adds a header, for tests and tools.
+    pub fn with_header(mut self, name: &str, value: &str) -> Request {
+        self.headers
+            .push((name.to_ascii_lowercase(), String::from(value.trim())));
+        self
+    }
+
+    /// Sets the body, for tests and tools.
+    pub fn with_body(mut self, body: &[u8]) -> Request {
+        self.body = body.to_vec();
+        self
+    }
+
+    /// The first header of that name, in any case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        for (key, value) in self.headers.iter() {
+            if key.eq_ignore_ascii_case(name) {
+                return Some(value.as_str());
+            }
+        }
+        None
+    }
+
+    /// Every header of that name, in order.
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        let mut values: Vec<&str> = Vec::new();
+        for (key, value) in self.headers.iter() {
+            if key.eq_ignore_ascii_case(name) {
+                values.push(value.as_str());
+            }
+        }
+        values
+    }
+
+    /// A route parameter, such as `id` in `/notes/:id`, decoded.
+    pub fn param(&self, name: &str) -> Option<&str> {
+        for (key, value) in self.params.iter() {
+            if key == name {
+                return Some(value.as_str());
+            }
+        }
+        None
+    }
+
+    /// The query's pairs, decoded. Pairs that don't decode are skipped.
+    pub fn query_pairs(&self) -> Vec<(String, String)> {
+        parse_pairs(&self.query, self.max_pairs)
+    }
+
+    /// The first query value of that name, decoded.
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        for (key, value) in self.query_pairs() {
+            if key == name {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// The body, if it is UTF-8.
+    pub fn body_text(&self) -> Option<&str> {
+        match std::str::from_utf8(&self.body) {
+            Ok(text) => Some(text),
+            Err(_) => None,
+        }
+    }
+
+    /// The media type of the body, in lowercase and without parameters, such
+    /// as `application/json`.
+    pub fn content_type(&self) -> Option<String> {
+        let value = self.header("content-type")?;
+        let media = match value.split_once(';') {
+            Some((media, _)) => media,
+            None => value,
+        };
+        Some(media.trim().to_ascii_lowercase())
+    }
+
+    /// The body as JSON. Fails with a ready response: 415 unless the body is
+    /// `application/json` or a `+json` type, and 400 if it doesn't parse.
+    pub fn json(&self) -> Result<Value, Response> {
+        let is_json = match self.content_type() {
+            Some(media) => media == "application/json" || media.ends_with("+json"),
+            None => false,
+        };
+        if !is_json {
+            return Err(Response::error(415, "expected Content-Type: application/json"));
+        }
+        let text = match self.body_text() {
+            Some(text) => text,
+            None => return Err(Response::error(400, "body is not UTF-8")),
+        };
+        match json::parse(text) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(Response::error(400, &format!("invalid JSON: {}", error))),
+        }
+    }
+
+    /// The body as `application/x-www-form-urlencoded` pairs. Fails with 415
+    /// for another type and 400 if it isn't UTF-8.
+    pub fn form(&self) -> Result<Vec<(String, String)>, Response> {
+        if self.content_type().as_deref() != Some("application/x-www-form-urlencoded") {
+            return Err(Response::error(
+                415,
+                "expected Content-Type: application/x-www-form-urlencoded",
+            ));
+        }
+        match self.body_text() {
+            Some(text) => Ok(parse_pairs(text, self.max_pairs)),
+            None => Err(Response::error(400, "body is not UTF-8")),
+        }
+    }
+
+    /// The value of a cookie, as sent.
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        for header in self.header_values("cookie") {
+            for piece in header.split(';') {
+                if let Some((key, value)) = piece.trim().split_once('=') {
+                    if key == name {
+                        let value = value.trim();
+                        let value = if value.len() >= 2
+                            && value.starts_with('"')
+                            && value.ends_with('"')
+                        {
+                            &value[1..value.len() - 1]
+                        } else {
+                            value
+                        };
+                        return Some(value);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The token of `Authorization: Bearer <token>`.
+    pub fn bearer_token(&self) -> Option<&str> {
+        let value = self.header("authorization")?;
+        let (scheme, token) = value.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        let token = token.trim();
+        if token.is_empty() { None } else { Some(token) }
+    }
+
+    /// `None` if the request carries `Authorization: Bearer <expected>`, and
+    /// otherwise a 401 to return. The comparison doesn't stop at the first
+    /// differing byte.
+    pub fn require_bearer(&self, expected: &str) -> Option<Response> {
+        let matches = match self.bearer_token() {
+            Some(token) => constant_time_eq(token.as_bytes(), expected.as_bytes()),
+            None => false,
+        };
+        if matches && !expected.is_empty() {
+            None
+        } else {
+            Some(
+                Response::error(401, "a valid bearer token is required")
+                    .with_header("WWW-Authenticate", "Bearer"),
+            )
+        }
+    }
+
+    /// Whether the client wants the connection kept open after this request.
+    pub fn wants_keep_alive(&self) -> bool {
+        let mut close = false;
+        let mut keep = false;
+        for value in self.header_values("connection") {
+            for token in value.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    keep = true;
+                }
+            }
+        }
+        if close {
+            return false;
+        }
+        self.minor_version >= 1 || keep
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_query_and_cookies() {
+        let request = Request::new(Method::Get, "/a?x=1&y=two+words&x=3")
+            .with_header("Cookie", "session=abc; theme=\"dark\"")
+            .with_header("Authorization", "Bearer t0ken");
+        assert!(request.query_param("x") == Some(String::from("1")));
+        assert!(request.query_param("y") == Some(String::from("two words")));
+        assert!(request.query_param("z") == None);
+        assert!(request.cookie("session") == Some("abc"));
+        assert!(request.cookie("theme") == Some("dark"));
+        assert!(request.cookie("none") == None);
+        assert!(request.bearer_token() == Some("t0ken"));
+        assert!(request.require_bearer("t0ken").is_none());
+        assert!(request.require_bearer("other").unwrap().status == 401);
+        assert!(request.require_bearer("").is_some());
+    }
+
+    #[test]
+    fn reads_json_bodies() {
+        let good = Request::new(Method::Post, "/")
+            .with_header("Content-Type", "application/json; charset=utf-8")
+            .with_body(b"{\"a\":1}");
+        assert!(good.json().ok().unwrap().get("a").unwrap().as_i64() == Some(1));
+        let untyped = Request::new(Method::Post, "/").with_body(b"{}");
+        assert!(untyped.json().err().unwrap().status == 415);
+        let broken = Request::new(Method::Post, "/")
+            .with_header("Content-Type", "application/json")
+            .with_body(b"{");
+        assert!(broken.json().err().unwrap().status == 400);
+    }
+
+    #[test]
+    fn decides_keep_alive() {
+        let mut request = Request::new(Method::Get, "/");
+        assert!(request.wants_keep_alive());
+        request = request.with_header("Connection", "Close");
+        assert!(!request.wants_keep_alive());
+        let mut old = Request::new(Method::Get, "/");
+        old.minor_version = 0;
+        assert!(!old.wants_keep_alive());
+        old = old.with_header("Connection", "keep-alive");
+        assert!(old.wants_keep_alive());
+    }
+}

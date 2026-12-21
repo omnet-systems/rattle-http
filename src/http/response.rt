@@ -1,0 +1,525 @@
+//! Responses, their wire encoding and cookies.
+
+use super::encoding::{is_field_value, is_token};
+use super::json::{self, Value};
+
+pub struct Response {
+    pub status: u16,
+    /// Headers that the handler set. The server adds `Content-Length`,
+    /// `Connection`, `Date`, `X-Request-Id` and, unless the handler set them,
+    /// the security defaults.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Headers that only the server may set, since they frame the connection.
+const RESERVED: [&str; 10] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+    "proxy-connection",
+    "date",
+    "x-request-id",
+];
+
+impl Response {
+    pub fn new(status: u16) -> Response {
+        Response {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// The same as `new`, for code that reads better with it.
+    pub fn empty(status: u16) -> Response {
+        Response::new(status)
+    }
+
+    /// 204 No Content.
+    pub fn no_content() -> Response {
+        Response::new(204)
+    }
+
+    pub fn text(status: u16, text: &str) -> Response {
+        Response::bytes(status, "text/plain; charset=utf-8", text.as_bytes().to_vec())
+    }
+
+    /// An HTML page. Escape any text that came from a client with
+    /// `escape_html` first.
+    pub fn html(status: u16, html: &str) -> Response {
+        Response::bytes(status, "text/html; charset=utf-8", html.as_bytes().to_vec())
+    }
+
+    pub fn json(status: u16, value: &Value) -> Response {
+        Response::bytes(status, "application/json", value.to_json().into_bytes())
+    }
+
+    /// `json` has to be a complete JSON document already.
+    pub fn json_text(status: u16, json: &str) -> Response {
+        Response::bytes(status, "application/json", json.as_bytes().to_vec())
+    }
+
+    pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Response {
+        Response::new(status)
+            .with_header("Content-Type", content_type)
+            .with_body(body)
+    }
+
+    /// A redirect to a path on this server. A `location` that isn't a path,
+    /// such as `//evil.example` or `https://...`, becomes `/`, so a redirect
+    /// built from client input can't leave the site.
+    pub fn redirect(status: u16, location: &str) -> Response {
+        let local = location.starts_with('/')
+            && !location.starts_with("//")
+            && !location.starts_with("/\\")
+            && is_field_value(location);
+        let target = if local { location } else { "/" };
+        Response::new(status).with_header("Location", target)
+    }
+
+    /// `{"error":"<reason phrase>","detail":"<detail>"}`
+    pub fn error(status: u16, detail: &str) -> Response {
+        let body = json::object()
+            .with("error", reason(status))
+            .with("detail", detail);
+        Response::json(status, &body)
+    }
+
+    /// Adds a header. One with a bad name or value, or one the server owns,
+    /// is dropped when the response is sent.
+    pub fn with_header(mut self, name: &str, value: &str) -> Response {
+        self.headers.push((String::from(name), String::from(value)));
+        self
+    }
+
+    /// Replaces every header of that name with one value.
+    pub fn set_header(&mut self, name: &str, value: &str) {
+        self.headers
+            .retain(|pair: &(String, String)| !pair.0.eq_ignore_ascii_case(name));
+        self.headers.push((String::from(name), String::from(value)));
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        for (key, value) in self.headers.iter() {
+            if key.eq_ignore_ascii_case(name) {
+                return Some(value.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn with_body(mut self, body: Vec<u8>) -> Response {
+        self.body = body;
+        self
+    }
+
+    /// Adds `Set-Cookie`. A cookie with a bad name, value or path is dropped.
+    pub fn with_cookie(self, cookie: &Cookie) -> Response {
+        match cookie.to_header() {
+            Some(value) => self.with_header("Set-Cookie", &value),
+            None => self,
+        }
+    }
+
+    /// Appends the bytes on the wire to `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>, frame: &Frame<'_>) {
+        // A handler can't send an interim or a made-up status.
+        let status = if self.status < 200 || self.status > 599 {
+            500
+        } else {
+            self.status
+        };
+        out.extend_from_slice(b"HTTP/1.1 ");
+        out.extend_from_slice(status.to_string().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(reason(status).as_bytes());
+        out.extend_from_slice(b"\r\n");
+        let mut has_type = false;
+        let mut has_cache = false;
+        let mut has_policy = false;
+        let mut has_frame = false;
+        let mut has_sniff = false;
+        let mut has_referrer = false;
+        let mut has_resource = false;
+        for (name, value) in self.headers.iter() {
+            if !is_token(name) || !is_field_value(value) || is_reserved(name) {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            match lower.as_str() {
+                "content-type" => has_type = true,
+                "cache-control" => has_cache = true,
+                "content-security-policy" => has_policy = true,
+                "x-frame-options" => has_frame = true,
+                "x-content-type-options" => has_sniff = true,
+                "referrer-policy" => has_referrer = true,
+                "cross-origin-resource-policy" => has_resource = true,
+                _ => {}
+            }
+            push_header(out, name, value.trim());
+        }
+        let bodiless = status == 204 || status == 304;
+        if !has_type && !bodiless && !self.body.is_empty() {
+            push_header(out, "Content-Type", "application/octet-stream");
+        }
+        if !has_sniff {
+            push_header(out, "X-Content-Type-Options", "nosniff");
+        }
+        if !has_frame {
+            push_header(out, "X-Frame-Options", "DENY");
+        }
+        if !has_referrer {
+            push_header(out, "Referrer-Policy", "no-referrer");
+        }
+        if !has_resource {
+            push_header(out, "Cross-Origin-Resource-Policy", "same-origin");
+        }
+        if !has_policy {
+            let is_html = match self.header("content-type") {
+                Some(kind) => kind.to_ascii_lowercase().starts_with("text/html"),
+                None => false,
+            };
+            let policy = if is_html {
+                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            } else {
+                "default-src 'none'; frame-ancestors 'none'"
+            };
+            push_header(out, "Content-Security-Policy", policy);
+        }
+        if !has_cache {
+            push_header(out, "Cache-Control", "no-store");
+        }
+        if !frame.date.is_empty() {
+            push_header(out, "Date", frame.date);
+        }
+        if frame.request_id != 0 {
+            push_header(out, "X-Request-Id", &frame.request_id.to_string());
+        }
+        if !bodiless {
+            push_header(out, "Content-Length", &self.body.len().to_string());
+        }
+        if frame.keep_alive {
+            if frame.announce_keep_alive {
+                push_header(out, "Connection", "keep-alive");
+            }
+        } else {
+            push_header(out, "Connection", "close");
+        }
+        out.extend_from_slice(b"\r\n");
+        if frame.include_body && !bodiless {
+            out.extend_from_slice(&self.body);
+        }
+    }
+
+    /// The bytes on the wire for a response that closes its connection.
+    pub fn encode(&self, include_body: bool) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let frame = Frame {
+            include_body,
+            keep_alive: false,
+            announce_keep_alive: false,
+            date: "",
+            request_id: 0,
+        };
+        self.encode_into(&mut out, &frame);
+        out
+    }
+}
+
+/// How the server frames a response on its connection.
+pub struct Frame<'a> {
+    /// False for a reply to HEAD, which keeps its length but drops its body.
+    pub include_body: bool,
+    pub keep_alive: bool,
+    /// An HTTP/1.0 client needs `Connection: keep-alive` said explicitly.
+    pub announce_keep_alive: bool,
+    pub date: &'a str,
+    pub request_id: u64,
+}
+
+fn push_header(out: &mut Vec<u8>, name: &str, value: &str) {
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value.as_bytes());
+    out.extend_from_slice(b"\r\n");
+}
+
+fn is_reserved(name: &str) -> bool {
+    for reserved in RESERVED.iter() {
+        if name.eq_ignore_ascii_case(reserved) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn reason(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        507 => "Insufficient Storage",
+        _ => "Unknown",
+    }
+}
+
+/// `text` as a quoted JSON string, safe to place inside HTML too.
+pub fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    json::write_string(&mut out, text);
+    out
+}
+
+/// Escapes `& < > " '` for HTML text and attribute values.
+pub fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+/// A `Set-Cookie` value. It starts `HttpOnly`, `SameSite=Strict` and
+/// `Path=/`, so a script can't read it and another site can't send it.
+#[derive(Clone)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    pub max_age: Option<i64>,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: SameSite,
+}
+
+impl Cookie {
+    pub fn new(name: &str, value: &str) -> Cookie {
+        Cookie {
+            name: String::from(name),
+            value: String::from(value),
+            path: String::from("/"),
+            max_age: None,
+            http_only: true,
+            secure: false,
+            same_site: SameSite::Strict,
+        }
+    }
+
+    /// A cookie that tells the browser to delete `name`.
+    pub fn removal(name: &str) -> Cookie {
+        Cookie::new(name, "").max_age(0)
+    }
+
+    pub fn path(mut self, path: &str) -> Cookie {
+        self.path = String::from(path);
+        self
+    }
+
+    pub fn max_age(mut self, seconds: i64) -> Cookie {
+        self.max_age = Some(seconds);
+        self
+    }
+
+    /// Lets scripts read the cookie. Avoid this for session cookies.
+    pub fn readable_by_scripts(mut self) -> Cookie {
+        self.http_only = false;
+        self
+    }
+
+    /// Sends the cookie over HTTPS only. Browsers treat `localhost` as
+    /// secure, so this works there too.
+    pub fn secure(mut self) -> Cookie {
+        self.secure = true;
+        self
+    }
+
+    /// `SameSite=None` needs `Secure`, so this sets that too.
+    pub fn same_site(mut self, same_site: SameSite) -> Cookie {
+        self.same_site = same_site;
+        if same_site == SameSite::None {
+            self.secure = true;
+        }
+        self
+    }
+
+    /// The header value, or `None` if a part has characters a cookie can't.
+    pub fn to_header(&self) -> Option<String> {
+        if !is_token(&self.name) || !self.value.bytes().all(is_cookie_byte) {
+            return None;
+        }
+        if !self.path.starts_with('/')
+            || self.path.contains(';')
+            || !is_field_value(&self.path)
+        {
+            return None;
+        }
+        let mut out = String::new();
+        out.push_str(&self.name);
+        out.push('=');
+        out.push_str(&self.value);
+        out.push_str("; Path=");
+        out.push_str(&self.path);
+        if let Some(seconds) = self.max_age {
+            out.push_str("; Max-Age=");
+            out.push_str(&(if seconds < 0 { 0 } else { seconds }).to_string());
+        }
+        if self.http_only {
+            out.push_str("; HttpOnly");
+        }
+        if self.secure {
+            out.push_str("; Secure");
+        }
+        out.push_str(match self.same_site {
+            SameSite::Strict => "; SameSite=Strict",
+            SameSite::Lax => "; SameSite=Lax",
+            SameSite::None => "; SameSite=None",
+        });
+        Some(out)
+    }
+}
+
+/// RFC 6265's cookie-octet.
+fn is_cookie_byte(byte: u8) -> bool {
+    byte == 0x21
+        || (0x23..=0x2b).contains(&byte)
+        || (0x2d..=0x3a).contains(&byte)
+        || (0x3c..=0x5b).contains(&byte)
+        || (0x5d..=0x7e).contains(&byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire(response: &Response) -> String {
+        String::from_utf8(response.encode(true)).ok().unwrap()
+    }
+
+    #[test]
+    fn drops_header_injection() {
+        let text = wire(
+            &Response::new(200)
+                .with_header("content-length", "42")
+                .with_header("X", "a\r\nY: b")
+                .with_header("Bad Name", "v")
+                .with_header("Transfer-Encoding", "chunked"),
+        );
+        assert!(!text.contains("Y: b"));
+        assert!(!text.contains("42"));
+        assert!(!text.contains("Bad Name"));
+        assert!(!text.contains("chunked"));
+        assert!(text.contains("Content-Length: 0\r\n"));
+    }
+
+    #[test]
+    fn adds_security_defaults_unless_set() {
+        let text = wire(&Response::text(200, "hi"));
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(text.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(text.contains("Cache-Control: no-store\r\n"));
+        assert!(text.ends_with("Connection: close\r\n\r\nhi"));
+        let custom = wire(&Response::text(200, "hi").with_header("Cache-Control", "max-age=60"));
+        assert!(custom.contains("Cache-Control: max-age=60\r\n"));
+        assert!(!custom.contains("no-store"));
+    }
+
+    #[test]
+    fn frames_special_statuses() {
+        let text = wire(&Response::new(204).with_body(b"x".to_vec()));
+        assert!(!text.contains("Content-Length"));
+        assert!(!text.ends_with("x"));
+        assert!(wire(&Response::new(101)).starts_with("HTTP/1.1 500 "));
+        let head = String::from_utf8(Response::text(200, "body").encode(false)).ok().unwrap();
+        assert!(head.contains("Content-Length: 4\r\n"));
+        assert!(head.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn keeps_redirects_local() {
+        assert!(Response::redirect(303, "/next").header("location") == Some("/next"));
+        assert!(Response::redirect(303, "//evil.example").header("location") == Some("/"));
+        assert!(Response::redirect(303, "https://evil.example").header("location") == Some("/"));
+        assert!(Response::redirect(303, "/\\evil.example").header("location") == Some("/"));
+    }
+
+    #[test]
+    fn builds_cookies() {
+        let cookie = Cookie::new("session", "abc123").max_age(3600);
+        assert!(
+            cookie.to_header()
+                == Some(String::from(
+                    "session=abc123; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict"
+                ))
+        );
+        assert!(Cookie::new("a", "b;c").to_header() == None);
+        assert!(Cookie::new("a b", "c").to_header() == None);
+        assert!(Cookie::new("a", "b").path("/x;y").to_header() == None);
+        let cross = Cookie::new("a", "b").same_site(SameSite::None).to_header().unwrap();
+        assert!(cross.contains("; Secure; SameSite=None"));
+    }
+
+    #[test]
+    fn escapes_html_and_json() {
+        assert!(escape_html("<a href='x'>&\"</a>") == "&lt;a href=&#x27;x&#x27;&gt;&amp;&quot;&lt;/a&gt;");
+        assert!(json_string("a\"b\\\n\u{1}") == "\"a\\\"b\\\\\\n\\u0001\"");
+    }
+}

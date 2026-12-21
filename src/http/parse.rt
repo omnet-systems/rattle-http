@@ -1,0 +1,878 @@
+//! A strict, incremental HTTP/1.1 request reader.
+//!
+//! It reads from any `Wire`, so tests can feed it bytes in any split. It
+//! holds at most `max_head` bytes of head and `max_body` bytes of body, and
+//! it refuses the ambiguous framings that request smuggling relies on: both
+//! `Content-Length` and `Transfer-Encoding`, differing lengths, codings
+//! other than `chunked`, bare line feeds and folded header lines.
+
+use super::config::Config;
+use super::encoding::{hex_value, is_field_value, is_token};
+use super::method::Method;
+use super::request::Request;
+use super::response::Response;
+use std::io;
+use std::time::{Duration, Instant};
+
+/// A byte stream with timeouts, such as a TCP connection.
+pub trait Wire {
+    /// Reads some bytes, waiting at most `timeout`. Zero means the peer
+    /// closed its side.
+    fn read_some(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize>;
+    fn write_all_bytes(&mut self, bytes: &[u8]) -> io::Result<()>;
+}
+
+impl Wire for std::net::TcpStream {
+    fn read_some(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        // A zero timeout means "forever" to the socket, so wait a moment.
+        let timeout = if timeout.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            timeout
+        };
+        self.set_read_timeout(Some(timeout))?;
+        io::Read::read(self, buffer)
+    }
+
+    fn write_all_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        io::Write::write_all(self, bytes)
+    }
+}
+
+/// Why no request reached the handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    /// The connection closed or went idle between requests. Nothing is sent.
+    Closed,
+    /// A read failed. Nothing more can be sent.
+    Io,
+    /// The request didn't arrive within the request timeout.
+    Timeout,
+    BadRequest(&'static str),
+    HeadTooLarge,
+    BodyTooLarge,
+    LengthRequired,
+    ExpectationFailed,
+    NotImplemented(&'static str),
+    BadVersion,
+}
+
+impl ParseError {
+    /// The response to send, if one can be.
+    pub fn response(&self) -> Option<Response> {
+        match self {
+            ParseError::Closed | ParseError::Io => None,
+            ParseError::Timeout => Some(Response::error(408, "the request was not received in time")),
+            ParseError::BadRequest(why) => Some(Response::error(400, why)),
+            ParseError::HeadTooLarge => Some(Response::error(431, "request head is too large")),
+            ParseError::BodyTooLarge => Some(Response::error(413, "request body is too large")),
+            ParseError::LengthRequired => Some(Response::error(411, "a body needs a Content-Length")),
+            ParseError::ExpectationFailed => Some(Response::error(417, "only Expect: 100-continue")),
+            ParseError::NotImplemented(why) => Some(Response::error(501, why)),
+            ParseError::BadVersion => Some(Response::error(505, "only HTTP/1.0 and HTTP/1.1")),
+        }
+    }
+}
+
+/// How the body is framed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    Length(usize),
+    Chunked,
+}
+
+/// The request line and headers.
+#[derive(Debug)]
+pub struct Head {
+    pub method: Method,
+    pub path: String,
+    pub query: String,
+    pub minor_version: u8,
+    pub headers: Vec<(String, String)>,
+    pub framing: Framing,
+    pub expects_continue: bool,
+}
+
+/// Bytes read from a connection but not yet used, which may hold the start
+/// of the next pipelined request.
+pub struct Buffer {
+    bytes: Vec<u8>,
+    start: usize,
+}
+
+impl Buffer {
+    pub fn new() -> Buffer {
+        Buffer {
+            bytes: Vec::with_capacity(4096),
+            start: 0,
+        }
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start >= self.bytes.len()
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.start += count;
+        if self.start >= self.bytes.len() {
+            self.bytes.clear();
+            self.start = 0;
+        }
+    }
+
+    /// Drops consumed bytes so the buffer doesn't grow with each request.
+    fn compact(&mut self) {
+        if self.start > 0 {
+            self.bytes.drain(..self.start);
+            self.start = 0;
+        }
+    }
+
+    /// Reads more bytes, at most `most`, before `deadline`.
+    fn fill<W: Wire>(&mut self, wire: &mut W, most: usize, deadline: Instant) -> Result<usize, ParseError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ParseError::Timeout);
+        }
+        self.compact();
+        let mut chunk = [0u8; 16 * 1024];
+        let want = if most < chunk.len() { most } else { chunk.len() };
+        if want == 0 {
+            return Ok(0);
+        }
+        match wire.read_some(&mut chunk[..want], deadline - now) {
+            Ok(count) => {
+                self.bytes.extend_from_slice(&chunk[..count]);
+                Ok(count)
+            }
+            Err(error) => {
+                if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut {
+                    Err(ParseError::Timeout)
+                } else {
+                    Err(ParseError::Io)
+                }
+            }
+        }
+    }
+}
+
+/// The position just past the first `\r\n\r\n` at or after `from`.
+pub fn find_head_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 4 <= bytes.len() {
+        if bytes[i + 3] != b'\n' {
+            // Skip ahead: the delimiter can't end before the next `\n`.
+            i += if bytes[i + 3] == b'\r' { 1 } else { 4 };
+            continue;
+        }
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' && bytes[i + 2] == b'\r' {
+            return Some(i + 4);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reads one request. `idle` bounds the wait for its first byte, and
+/// `config.request_timeout` the wait for the rest once that came.
+pub fn read_request<W: Wire>(
+    wire: &mut W,
+    buffer: &mut Buffer,
+    config: &Config,
+    idle: Duration,
+) -> Result<Request, ParseError> {
+    // Wait for a first byte, which may already be buffered.
+    if buffer.is_empty() {
+        let deadline = Instant::now() + idle;
+        match buffer.fill(wire, config.max_head, deadline) {
+            Ok(0) => return Err(ParseError::Closed),
+            Ok(_) => {}
+            Err(ParseError::Timeout) => return Err(ParseError::Closed),
+            Err(error) => return Err(error),
+        }
+    }
+    let deadline = Instant::now() + config.request_timeout;
+
+    // RFC 9112 asks servers to ignore empty lines before a request.
+    let mut skipped = 0usize;
+    loop {
+        let pending = buffer.pending();
+        if pending.len() >= 2 && pending[0] == b'\r' && pending[1] == b'\n' {
+            buffer.consume(2);
+            skipped += 2;
+            if skipped > 64 {
+                return Err(ParseError::BadRequest("too many empty lines"));
+            }
+            continue;
+        }
+        if pending.is_empty() || (pending.len() == 1 && pending[0] == b'\r') {
+            match buffer.fill(wire, config.max_head, deadline)? {
+                0 => return Err(ParseError::Closed),
+                _ => continue,
+            }
+        }
+        break;
+    }
+
+    let mut scanned = 0usize;
+    let mut checked = 0usize;
+    let head_length = loop {
+        let pending = buffer.pending();
+        let found = find_head_end(pending, scanned);
+        // Refuse a bare line feed as soon as it arrives, rather than wait
+        // for a CRLF CRLF that a client using LF alone never sends.
+        let limit = match found {
+            Some(end) => end,
+            None => pending.len(),
+        };
+        while checked < limit {
+            if pending[checked] == b'\n' && (checked == 0 || pending[checked - 1] != b'\r') {
+                return Err(ParseError::BadRequest("bare line feed"));
+            }
+            checked += 1;
+        }
+        if let Some(end) = found {
+            break end;
+        }
+        if pending.len() >= config.max_head {
+            return Err(ParseError::HeadTooLarge);
+        }
+        // A delimiter split across reads starts in the last three bytes.
+        scanned = pending.len().saturating_sub(3);
+        let room = config.max_head - pending.len();
+        if buffer.fill(wire, room, deadline)? == 0 {
+            return Err(ParseError::BadRequest("connection closed mid-request"));
+        }
+    };
+    if head_length > config.max_head {
+        return Err(ParseError::HeadTooLarge);
+    }
+    let head = parse_head(&buffer.pending()[..head_length], config)?;
+    buffer.consume(head_length);
+
+    let body = match head.framing {
+        Framing::Length(length) => {
+            if head.expects_continue && length > 0 && buffer.pending().len() < length {
+                send_continue(wire)?;
+            }
+            read_exact_body(wire, buffer, length, deadline)?
+        }
+        Framing::Chunked => {
+            if head.expects_continue && buffer.is_empty() {
+                send_continue(wire)?;
+            }
+            read_chunked_body(wire, buffer, config, deadline)?
+        }
+    };
+
+    Ok(Request {
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        minor_version: head.minor_version,
+        headers: head.headers,
+        body,
+        params: Vec::new(),
+        peer: None,
+        id: 0,
+        max_pairs: config.max_pairs,
+    })
+}
+
+fn send_continue<W: Wire>(wire: &mut W) -> Result<(), ParseError> {
+    match wire.write_all_bytes(b"HTTP/1.1 100 Continue\r\n\r\n") {
+        Ok(()) => Ok(()),
+        Err(_) => Err(ParseError::Io),
+    }
+}
+
+fn read_exact_body<W: Wire>(
+    wire: &mut W,
+    buffer: &mut Buffer,
+    length: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, ParseError> {
+    while buffer.pending().len() < length {
+        let missing = length - buffer.pending().len();
+        if buffer.fill(wire, missing, deadline)? == 0 {
+            return Err(ParseError::BadRequest("body shorter than Content-Length"));
+        }
+    }
+    let body = buffer.pending()[..length].to_vec();
+    buffer.consume(length);
+    Ok(body)
+}
+
+/// Reads a line ending in CRLF, at most `most` bytes long without it, and
+/// returns it without the CRLF.
+fn read_line<W: Wire>(
+    wire: &mut W,
+    buffer: &mut Buffer,
+    most: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, ParseError> {
+    let mut scanned = 0usize;
+    loop {
+        let pending = buffer.pending();
+        let mut i = scanned;
+        while i < pending.len() {
+            if pending[i] == b'\n' {
+                if i == 0 || pending[i - 1] != b'\r' {
+                    return Err(ParseError::BadRequest("bare line feed"));
+                }
+                let line = pending[..i - 1].to_vec();
+                buffer.consume(i + 1);
+                return Ok(line);
+            }
+            i += 1;
+        }
+        if pending.len() > most + 1 {
+            return Err(ParseError::BadRequest("chunk line too long"));
+        }
+        scanned = pending.len();
+        if buffer.fill(wire, most + 2, deadline)? == 0 {
+            return Err(ParseError::BadRequest("connection closed mid-body"));
+        }
+    }
+}
+
+/// Decodes a chunked body, discarding chunk extensions and trailers.
+fn read_chunked_body<W: Wire>(
+    wire: &mut W,
+    buffer: &mut Buffer,
+    config: &Config,
+    deadline: Instant,
+) -> Result<Vec<u8>, ParseError> {
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let line = read_line(wire, buffer, 1024, deadline)?;
+        let size = parse_chunk_size(&line)?;
+        if size == 0 {
+            break;
+        }
+        let total = match body.len().checked_add(size) {
+            Some(total) => total,
+            None => return Err(ParseError::BodyTooLarge),
+        };
+        if total > config.max_body {
+            return Err(ParseError::BodyTooLarge);
+        }
+        let data = read_exact_body(wire, buffer, size, deadline)?;
+        body.extend_from_slice(&data);
+        let end = read_line(wire, buffer, 0, deadline)?;
+        if !end.is_empty() {
+            return Err(ParseError::BadRequest("chunk longer than its size"));
+        }
+    }
+    // Trailers, which are read and dropped, then the final empty line.
+    let mut trailer_bytes = 0usize;
+    loop {
+        let line = read_line(wire, buffer, config.max_head, deadline)?;
+        if line.is_empty() {
+            break;
+        }
+        trailer_bytes += line.len() + 2;
+        if trailer_bytes > config.max_head {
+            return Err(ParseError::HeadTooLarge);
+        }
+        let text = match std::str::from_utf8(&line) {
+            Ok(text) => text,
+            Err(_) => return Err(ParseError::BadRequest("trailer is not UTF-8")),
+        };
+        match text.split_once(':') {
+            Some((name, value)) => {
+                if !is_token(name) || !is_field_value(value) {
+                    return Err(ParseError::BadRequest("bad trailer"));
+                }
+            }
+            None => return Err(ParseError::BadRequest("bad trailer")),
+        }
+    }
+    Ok(body)
+}
+
+/// Parses `1a;name=value` as 26. Up to 15 hex digits, so it can't overflow.
+pub fn parse_chunk_size(line: &[u8]) -> Result<usize, ParseError> {
+    let mut size = 0usize;
+    let mut digits = 0usize;
+    let mut i = 0usize;
+    while i < line.len() {
+        match hex_value(line[i]) {
+            Some(digit) => {
+                digits += 1;
+                if digits > 15 {
+                    return Err(ParseError::BodyTooLarge);
+                }
+                size = size * 16 + digit as usize;
+                i += 1;
+            }
+            None => break,
+        }
+    }
+    if digits == 0 {
+        return Err(ParseError::BadRequest("bad chunk size"));
+    }
+    // What follows may be whitespace and extensions, which are ignored, but
+    // they have to be visible characters.
+    let rest = &line[i..];
+    let mut j = 0usize;
+    while j < rest.len() && (rest[j] == b' ' || rest[j] == b'\t') {
+        j += 1;
+    }
+    if j < rest.len() {
+        if rest[j] != b';' {
+            return Err(ParseError::BadRequest("bad chunk size"));
+        }
+        for byte in rest[j..].iter() {
+            if (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f {
+                return Err(ParseError::BadRequest("bad chunk extension"));
+            }
+        }
+    }
+    Ok(size)
+}
+
+/// Parses a decimal length with no sign and at most 18 digits.
+fn parse_length(text: &str) -> Option<usize> {
+    if text.is_empty() || text.len() > 18 {
+        return None;
+    }
+    let mut value = 0usize;
+    for byte in text.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + (byte - b'0') as usize;
+    }
+    Some(value)
+}
+
+fn trim_whitespace(text: &str) -> &str {
+    text.trim_matches(|c: char| c == ' ' || c == '\t')
+}
+
+/// Whether `host` looks like a `Host` value: a name or address and a port.
+fn is_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.bytes().all(|b: u8| {
+            b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':' || b == b'[' || b == b']' || b == b'_'
+        })
+}
+
+/// Parses the request line and headers, which end with the blank line.
+pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return Err(ParseError::BadRequest("request head is not UTF-8")),
+    };
+    let mut lines = text.split("\r\n");
+    let request_line = match lines.next() {
+        Some(line) => line,
+        None => return Err(ParseError::BadRequest("missing request line")),
+    };
+    let mut parts = request_line.split(' ');
+    let method_text = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if parts.next().is_some() || !is_token(method_text) || target.is_empty() {
+        return Err(ParseError::BadRequest("malformed request line"));
+    }
+    let minor_version = match version {
+        "HTTP/1.1" => 1u8,
+        "HTTP/1.0" => 0u8,
+        _ => {
+            let bytes = version.as_bytes();
+            if bytes.len() == 8
+                && version.starts_with("HTTP/")
+                && bytes[5].is_ascii_digit()
+                && bytes[6] == b'.'
+                && bytes[7].is_ascii_digit()
+            {
+                return Err(ParseError::BadVersion);
+            }
+            return Err(ParseError::BadRequest("malformed request line"));
+        }
+    };
+    let method = Method::parse(method_text);
+    if target.bytes().any(|b: u8| b < 0x21 || b >= 0x7f) {
+        return Err(ParseError::BadRequest("target has bad characters"));
+    }
+    let is_star = target == "*";
+    if !(target.starts_with('/') || (is_star && method == Method::Options)) {
+        return Err(ParseError::BadRequest("target must be an absolute path"));
+    }
+    if target.contains('#') {
+        return Err(ParseError::BadRequest("target has a fragment"));
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (String::from(path), String::from(query)),
+        None => (String::from(target), String::new()),
+    };
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut transfer_encodings = 0usize;
+    let mut expects_continue = false;
+    let mut host: Option<String> = None;
+    for line in lines {
+        if line.is_empty() {
+            // The blank line, and the empty piece after it.
+            continue;
+        }
+        if headers.len() >= config.max_headers {
+            return Err(ParseError::HeadTooLarge);
+        }
+        let (name, value) = match line.split_once(':') {
+            Some(pair) => pair,
+            None => return Err(ParseError::BadRequest("header without a colon")),
+        };
+        // This refuses folded lines and whitespace before the colon too.
+        if !is_token(name) {
+            return Err(ParseError::BadRequest("bad header name"));
+        }
+        if !is_field_value(value) {
+            return Err(ParseError::BadRequest("header value has control characters"));
+        }
+        let value = trim_whitespace(value);
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
+            "host" => {
+                if host.is_some() || !is_host(value) {
+                    return Err(ParseError::BadRequest("invalid Host"));
+                }
+                host = Some(String::from(value));
+            }
+            "content-length" => {
+                let length = match parse_length(value) {
+                    Some(length) => length,
+                    None => return Err(ParseError::BadRequest("bad Content-Length")),
+                };
+                if let Some(earlier) = content_length {
+                    if earlier != length {
+                        return Err(ParseError::BadRequest("conflicting Content-Length"));
+                    }
+                }
+                content_length = Some(length);
+            }
+            "transfer-encoding" => {
+                transfer_encodings += 1;
+                if !value.eq_ignore_ascii_case("chunked") {
+                    return Err(ParseError::NotImplemented("only Transfer-Encoding: chunked"));
+                }
+                chunked = true;
+            }
+            "expect" => {
+                if value.eq_ignore_ascii_case("100-continue") {
+                    expects_continue = true;
+                } else {
+                    return Err(ParseError::ExpectationFailed);
+                }
+            }
+            _ => {}
+        }
+        headers.push((name, String::from(value)));
+    }
+
+    if minor_version == 1 && host.is_none() {
+        return Err(ParseError::BadRequest("missing Host"));
+    }
+    let framing = if chunked {
+        if transfer_encodings > 1 {
+            return Err(ParseError::BadRequest("repeated Transfer-Encoding"));
+        }
+        if content_length.is_some() {
+            return Err(ParseError::BadRequest("both Content-Length and Transfer-Encoding"));
+        }
+        if minor_version == 0 {
+            return Err(ParseError::BadRequest("Transfer-Encoding in HTTP/1.0"));
+        }
+        Framing::Chunked
+    } else {
+        match content_length {
+            Some(length) => {
+                if length > config.max_body {
+                    return Err(ParseError::BodyTooLarge);
+                }
+                Framing::Length(length)
+            }
+            None => {
+                if method.needs_length() {
+                    return Err(ParseError::LengthRequired);
+                }
+                Framing::Length(0)
+            }
+        }
+    };
+    Ok(Head {
+        method,
+        path,
+        query,
+        minor_version,
+        headers,
+        framing,
+        expects_continue,
+    })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Feeds fixed pieces, one per read, and records what is written.
+    pub struct Script {
+        pub pieces: Vec<Vec<u8>>,
+        pub next: usize,
+        pub written: Vec<u8>,
+    }
+
+    impl Script {
+        pub fn new(pieces: Vec<&[u8]>) -> Script {
+            Script {
+                pieces: pieces.iter().map(|p: &&[u8]| p.to_vec()).collect(),
+                next: 0,
+                written: Vec::new(),
+            }
+        }
+
+        /// Splits `bytes` into pieces of `size` bytes.
+        pub fn split(bytes: &[u8], size: usize) -> Script {
+            let mut pieces: Vec<Vec<u8>> = Vec::new();
+            for piece in bytes.chunks(size) {
+                pieces.push(piece.to_vec());
+            }
+            Script {
+                pieces,
+                next: 0,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Wire for Script {
+        fn read_some(&mut self, buffer: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+            if self.next >= self.pieces.len() {
+                return Ok(0);
+            }
+            let piece = &mut self.pieces[self.next];
+            let count = if piece.len() < buffer.len() { piece.len() } else { buffer.len() };
+            buffer[..count].copy_from_slice(&piece[..count]);
+            if count == piece.len() {
+                self.next += 1;
+            } else {
+                piece.drain(..count);
+            }
+            Ok(count)
+        }
+
+        fn write_all_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.written.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn config() -> Config {
+        Config::default().max_body(1000).max_head(512)
+    }
+
+    fn read_all(bytes: &[u8], size: usize) -> Vec<Result<Request, ParseError>> {
+        let mut script = Script::split(bytes, size);
+        let mut buffer = Buffer::new();
+        let mut results: Vec<Result<Request, ParseError>> = Vec::new();
+        loop {
+            let result = read_request(&mut script, &mut buffer, &config(), Duration::from_secs(1));
+            let stop = result.is_err();
+            results.push(result);
+            if stop {
+                return results;
+            }
+        }
+    }
+
+    fn head(text: &str) -> Result<Head, ParseError> {
+        parse_head(text.as_bytes(), &config())
+    }
+
+    #[test]
+    fn parses_get_with_query() {
+        let parsed = head("GET /health?x=1 HTTP/1.1\r\nHost: a\r\n\r\n").ok().unwrap();
+        assert!(parsed.method == Method::Get);
+        assert!(parsed.path == "/health");
+        assert!(parsed.query == "x=1");
+        assert!(parsed.headers.len() == 1);
+        assert!(parsed.framing == Framing::Length(0));
+    }
+
+    #[test]
+    fn refuses_bad_heads() {
+        let cases: [(&str, ParseError); 16] = [
+            ("POST /a HTTP/1.1\r\nHost: a\r\n\r\n", ParseError::LengthRequired),
+            ("GET / HTTP/2.0\r\n\r\n", ParseError::BadVersion),
+            ("GET  / HTTP/1.1\r\n\r\n", ParseError::BadRequest("malformed request line")),
+            ("GET / HTTP/1.1\r\nHost: a\r\nNo colon\r\n\r\n", ParseError::BadRequest("header without a colon")),
+            ("GET / HTTP/1.1\r\nHost : a\r\n\r\n", ParseError::BadRequest("bad header name")),
+            ("GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n", ParseError::BadRequest("header without a colon")),
+            ("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n", ParseError::BadRequest("bad Content-Length")),
+            ("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1, 1\r\n\r\n", ParseError::BadRequest("bad Content-Length")),
+            ("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", ParseError::BadRequest("conflicting Content-Length")),
+            ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", ParseError::NotImplemented("only Transfer-Encoding: chunked")),
+            ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n", ParseError::BadRequest("both Content-Length and Transfer-Encoding")),
+            ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", ParseError::BadRequest("repeated Transfer-Encoding")),
+            ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1001\r\n\r\n", ParseError::BodyTooLarge),
+            ("GET / HTTP/1.1\r\n\r\n", ParseError::BadRequest("missing Host")),
+            ("GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n", ParseError::BadRequest("target must be an absolute path")),
+            ("GET / HTTP/1.1\r\nHost: a\r\nExpect: magic\r\n\r\n", ParseError::ExpectationFailed),
+        ];
+        for (text, expected) in cases.iter() {
+            let result = head(text);
+            assert!(result.is_err());
+            assert!(result.err().unwrap() == *expected);
+        }
+        assert!(head("GET / HTTP/1.1\r\nHost: a\r\nX: a\u{1}b\r\n\r\n").is_err());
+        assert!(head("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").is_err());
+        assert!(head("GET /\u{7f} HTTP/1.1\r\nHost: a\r\n\r\n").is_err());
+        assert!(head("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n").is_ok());
+        assert!(head("GET * HTTP/1.1\r\nHost: a\r\n\r\n").is_err());
+        assert!(head("GET / HTTP/1.0\r\n\r\n").is_ok());
+    }
+
+    #[test]
+    fn finds_head_end() {
+        assert!(find_head_end(b"GET / HTTP/1.1\r\n\r\nxy", 0) == Some(18));
+        assert!(find_head_end(b"GET / HTTP/1.1\r\n", 0) == None);
+        assert!(find_head_end(b"\r\n\r\n", 0) == Some(4));
+        assert!(find_head_end(b"a\r\r\n\r\n", 0) == Some(6));
+        assert!(find_head_end(b"ab\r\n\r", 0) == None);
+    }
+
+    #[test]
+    fn reads_pipelined_requests_in_any_split() {
+        let wire = b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n\
+POST /b HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello\
+POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n10\r\n0123456789abcdef\r\n0\r\nT: v\r\n\r\n\
+\r\nGET /d HTTP/1.0\r\n\r\n";
+        for size in [1usize, 2, 3, 7, 64, 4096] {
+            let results = read_all(wire, size);
+            assert!(results.len() == 5);
+            let paths = ["/a", "/b", "/c", "/d"];
+            let mut i = 0;
+            while i < 4 {
+                let request = results[i].as_ref().ok().unwrap();
+                assert!(request.path == paths[i]);
+                i += 1;
+            }
+            assert!(results[1].as_ref().ok().unwrap().body == b"hello".to_vec());
+            assert!(results[2].as_ref().ok().unwrap().body == b"abc0123456789abcdef".to_vec());
+            assert!(results[4].as_ref().err() == Some(&ParseError::Closed));
+        }
+    }
+
+    #[test]
+    fn refuses_bad_chunks() {
+        let bad: [&[u8]; 6] = [
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nz\r\n",
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcd\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\n",
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3e9\r\n",
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nbad trailer\r\n\r\n",
+        ];
+        for wire in bad.iter() {
+            let results = read_all(wire, 5);
+            assert!(results.len() == 1);
+            assert!(results[0].as_ref().err() != Some(&ParseError::Closed));
+        }
+        assert!(parse_chunk_size(b"1A ; a=\"b\"").ok() == Some(26));
+        assert!(parse_chunk_size(b"1 x").is_err());
+    }
+
+    #[test]
+    fn sends_continue_only_when_waiting() {
+        let mut script = Script::new(vec![
+            b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n",
+            b"ok",
+        ]);
+        let mut buffer = Buffer::new();
+        let request = read_request(&mut script, &mut buffer, &config(), Duration::from_secs(1))
+            .ok()
+            .unwrap();
+        assert!(request.body == b"ok".to_vec());
+        assert!(script.written == b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
+
+        let mut eager = Script::new(vec![
+            b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nok",
+        ]);
+        let mut buffer = Buffer::new();
+        assert!(read_request(&mut eager, &mut buffer, &config(), Duration::from_secs(1)).is_ok());
+        assert!(eager.written.is_empty());
+    }
+
+    #[test]
+    fn bounds_the_head() {
+        let mut long = b"GET / HTTP/1.1\r\nHost: h\r\nX: ".to_vec();
+        long.extend_from_slice(&[b'a'; 600]);
+        long.extend_from_slice(b"\r\n\r\n");
+        let results = read_all(&long, 100);
+        assert!(results[0].as_ref().err() == Some(&ParseError::HeadTooLarge));
+        let results = read_all(b"GET / HTTP/1.1\r\nHost: h\r\n", 4);
+        assert!(results[0].as_ref().err() == Some(&ParseError::BadRequest("connection closed mid-request")));
+    }
+
+    /// A small deterministic generator, so the fuzz run is repeatable.
+    pub struct Rng(pub u64);
+
+    impl Rng {
+        pub fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        pub fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    #[test]
+    fn survives_mutated_input() {
+        let seeds: [&[u8]; 4] = [
+            b"GET /a?b=c HTTP/1.1\r\nHost: h\r\nCookie: a=b\r\n\r\n",
+            b"POST /b HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello",
+            b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3;x\r\nabc\r\n0\r\nT: v\r\n\r\n",
+            b"OPTIONS * HTTP/1.0\r\nExpect: 100-continue\r\n\r\n",
+        ];
+        let alphabet = b"\r\n :;0123456789abcdefABCDEF-/?%\t\x00\x7f\xff";
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut round = 0;
+        while round < 20_000 {
+            let mut bytes = seeds[rng.below(seeds.len())].to_vec();
+            let edits = 1 + rng.below(6);
+            let mut e = 0;
+            while e < edits {
+                let at = rng.below(bytes.len() + 1);
+                match rng.below(3) {
+                    0 => bytes.insert(at, alphabet[rng.below(alphabet.len())]),
+                    1 => {
+                        if at < bytes.len() {
+                            bytes.remove(at);
+                        }
+                    }
+                    _ => {
+                        if at < bytes.len() {
+                            bytes[at] = alphabet[rng.below(alphabet.len())];
+                        }
+                    }
+                }
+                e += 1;
+            }
+            // Any outcome is fine as long as nothing panics or hangs.
+            let _ = read_all(&bytes, 1 + rng.below(16));
+            round += 1;
+        }
+    }
+}
