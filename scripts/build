@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds and tests rattle-http with the Rattle compiler.
 #
-#   scripts/build            unit tests through Rattle's harness, then build/server at -O3
+#   scripts/build            unit tests through Rattle's harness, then build/server at -O3 --whole-program
 #   scripts/build --no-tests just build/server
 #
 # RATTLE_ROOT is the rattle/ folder of a Rattle checkout, the one with bootstrap.sh. The compiler is
@@ -89,7 +89,7 @@ if [ $tests = 1 ]; then
 fi
 
 # The example service, optimized.
-rattle build --unproved -O3 --crate-name notes --library-crates "$libraries" \
+rattle build --unproved -O3 --whole-program --crate-name notes --library-crates "$libraries" \
   --output "$here/build/server" "${built[@]}" \
   "rattle_http=$here/src/lib.rt,core,std" "notes=$here/examples/notes/main.rt,core,std,rattle_http" \
   2>&1 | grep -v '^note: this build checks no proof' || true

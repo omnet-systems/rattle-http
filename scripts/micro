@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Builds bench/micro with Rattle at -O3 --whole-program and runs it on one CPU.
+#   scripts/micro [ROUNDS] [-- EXTRA RATTLE OPTIONS]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+here=$PWD
+root=$(realpath "${RATTLE_ROOT:?set RATTLE_ROOT as for scripts/build}")
+compiler=$(realpath "${RATTLE_COMPILER:-$root/build/rattle}")
+scripts/build --no-tests >/dev/null  # refreshes build/std when the compiler changes
+rounds=${1:-1000000}
+shift || true
+[ "${1:-}" = -- ] && shift
+std=$here/build/std
+(cd "$root" && nice -n "${RATTLE_NICE:-10}" "$compiler" build --unproved -O3 --whole-program "$@" --crate-name micro \
+  --library-crates core,os,access,heap,global,alloc,std --output "$here/build/micro" \
+  core=$std/core.rti os=$std/os.rti,core access=$std/access.rti,core,os global=$std/global.rti,core \
+  alloc=$std/alloc.rti,core,global heap=$std/heap.rti,core,access,os \
+  std=$std/std.rti,core,access,alloc,global,heap,os \
+  "rattle_http=$here/src/lib.rt,core,std" "micro=$here/bench/micro/main.rt,core,std,rattle_http" \
+  2>&1 | grep -v '^note: this build checks no proof' || true)
+taskset -c "${MICRO_CPU:-2}" build/micro "$rounds"

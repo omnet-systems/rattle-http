@@ -56,3 +56,7 @@ scripts/bench --quick          # 1 round of 3 s
 scripts/bench --only rattle-http,hyper,nginx
 build/bench/loadgen 127.0.0.1:8080 /json --connections 64 --duration 10
 ```
+
+## Microbenchmark
+
+`scripts/micro [ROUNDS]` builds [`micro/main.rt`](micro/main.rt) with Rattle and times the server's own work per request on one CPU, without the network: parsing a request from memory, dispatching it and encoding the response, for a small request and a browser-like one with seven headers. It disturbs the machine far less than the full run, so it suits checking a change, but it leaves out the system calls, which cost more than all three. Each phase includes one clock read, about 45 ns.

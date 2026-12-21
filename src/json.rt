@@ -163,7 +163,7 @@ impl Value {
 
     /// The compact JSON text of this value.
     pub fn to_json(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(64);
         self.write_to(&mut out);
         out
     }
@@ -174,7 +174,7 @@ impl Value {
             Value::Null => out.push_str("null"),
             Value::Bool(true) => out.push_str("true"),
             Value::Bool(false) => out.push_str("false"),
-            Value::Int(value) => out.push_str(&value.to_string()),
+            Value::Int(value) => push_int(out, *value),
             Value::Float(value) => {
                 if value.is_finite() {
                     let text = value.to_string();
@@ -308,29 +308,83 @@ impl<T: Into<Value>> From<Option<T>> for Value {
 /// so the result is safe inside an HTML `<script>`, and U+2028 and U+2029,
 /// which old JavaScript can't hold in a string.
 pub fn write_string(out: &mut String, text: &str) {
+    out.reserve(text.len() + 2);
     out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                let code = c as u32;
-                out.push_str("\\u00");
-                out.push(hex_digit(code >> 4));
-                out.push(hex_digit(code & 0xf));
+    let bytes = text.as_bytes();
+    // Runs of bytes that need no escape are copied whole. Every escaped
+    // character but U+2028 and U+2029 is ASCII, and those two start with
+    // 0xE2, a leading byte, so each run starts and ends on a character
+    // boundary.
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if is_plain(byte) {
+            i += 1;
+            continue;
+        }
+        let escape: &str = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            b'<' => "\\u003c",
+            b'>' => "\\u003e",
+            b'&' => "\\u0026",
+            0xE2 => {
+                if i + 2 < bytes.len() && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+                    if bytes[i + 2] == 0xA8 { "\\u2028" } else { "\\u2029" }
+                } else {
+                    // Some other character starting with 0xE2.
+                    i += 1;
+                    continue;
+                }
             }
-            c => out.push(c),
+            _ => "",
+        };
+        out.push_str(&text[run..i]);
+        if escape.is_empty() {
+            // The rest of the control characters, and DEL.
+            out.push_str("\\u00");
+            out.push(hex_digit((byte >> 4) as u32));
+            out.push(hex_digit((byte & 0xf) as u32));
+            i += 1;
+        } else {
+            out.push_str(escape);
+            i += if byte == 0xE2 { 3 } else { 1 };
+        }
+        run = i;
+    }
+    out.push_str(&text[run..]);
+    out.push('"');
+}
+
+/// Whether a byte of a string is copied as it is.
+fn is_plain(byte: u8) -> bool {
+    byte >= 0x20 && byte != 0x7f && byte != b'"' && byte != b'\\' && byte != b'<' && byte != b'>' && byte != b'&' && byte != 0xE2
+}
+
+/// Appends `value` in decimal, without a temporary string.
+fn push_int(out: &mut String, value: i64) {
+    let mut digits = [0u8; 20];
+    let mut at = 20usize;
+    // `unsigned_abs` is exact even for i64::MIN.
+    let mut rest = value.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
         }
     }
-    out.push('"');
+    if value < 0 {
+        out.push('-');
+    }
+    for digit in digits[at..].iter() {
+        out.push(*digit as char);
+    }
 }
 
 fn hex_digit(value: u32) -> char {
@@ -615,6 +669,67 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The escaping `write_string` does, one character at a time.
+    fn write_string_spec(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '<' => out.push_str("\\u003c"),
+                '>' => out.push_str("\\u003e"),
+                '&' => out.push_str("\\u0026"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                    out.push_str("\\u00");
+                    out.push(hex_digit((c as u32) >> 4));
+                    out.push(hex_digit((c as u32) & 0xf));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    #[test]
+    fn escapes_strings_like_the_definition() {
+        // Every character below 0x80 alone and between others, and the
+        // characters around U+2028 that share its leading bytes.
+        let mut texts: Vec<String> = Vec::new();
+        let mut code = 0u32;
+        while code < 0x80 {
+            let c = char::from_u32(code).unwrap();
+            texts.push(c.to_string());
+            texts.push(format!("ab{}cd{}", c, c));
+            code += 1;
+        }
+        let wide = ['\u{2027}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{20ac}', '\u{e9}', '\u{1f600}', '\u{e000}'];
+        for c in wide.iter() {
+            texts.push(format!("{}", c));
+            texts.push(format!("x{}<{}\u{2028}y", c, c));
+        }
+        for text in texts.iter() {
+            let mut out = String::new();
+            write_string(&mut out, text);
+            assert!(out == write_string_spec(text));
+        }
+    }
+
+    #[test]
+    fn writes_integers() {
+        let values = [0i64, 1, -1, 9, -10, 1234567, i64::MAX, i64::MIN];
+        for value in values.iter() {
+            let mut out = String::new();
+            push_int(&mut out, *value);
+            assert!(out == value.to_string());
+        }
+    }
 
     #[test]
     fn parses_documents() {

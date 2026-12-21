@@ -16,7 +16,7 @@ use super::response::{Frame, Response};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,7 +30,6 @@ struct Shared {
     /// Workers waiting for a connection.
     idle: AtomicUsize,
     stopping: AtomicBool,
-    next_id: AtomicU64,
 }
 
 /// A server running in the background.
@@ -78,13 +77,16 @@ pub fn start(app: App, config: Config) -> std::io::Result<Running> {
         queued: AtomicUsize::new(0),
         idle: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
-        next_id: AtomicU64::new(1),
     });
     let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(workers);
     let mut i = 0usize;
     while i < workers {
         let shared = shared.clone();
-        handles.push(thread::spawn(move || work(&shared)));
+        let ids = Ids {
+            next: i as u64 + 1,
+            step: workers as u64,
+        };
+        handles.push(thread::spawn(move || work(&shared, ids)));
         i += 1;
     }
     let accepting = shared.clone();
@@ -155,7 +157,25 @@ fn refuse(mut stream: TcpStream) {
     let _ = stream.shutdown(Shutdown::Write);
 }
 
-fn work(shared: &Shared) {
+/// Request ids without a shared counter: worker `w` of `n` hands out
+/// `w + 1`, `w + 1 + n`, `w + 1 + 2n` and so on. Ids from one worker differ
+/// by multiples of `n`, and ids from different workers differ modulo `n`, so
+/// no two are equal, and no core has to wait on another's cache line for one.
+struct Ids {
+    next: u64,
+    step: u64,
+}
+
+impl Ids {
+    fn take(&mut self) -> u64 {
+        let id = self.next;
+        // Wrapping needs 2^64 requests, which no run reaches.
+        self.next = self.next.wrapping_add(self.step);
+        id
+    }
+}
+
+fn work(shared: &Shared, mut ids: Ids) {
     let mut clock = Clock::new();
     loop {
         let next = {
@@ -177,7 +197,7 @@ fn work(shared: &Shared) {
             }
         };
         match next {
-            Some((stream, peer)) => serve_connection(shared, stream, peer, &mut clock),
+            Some((stream, peer)) => serve_connection(shared, stream, peer, &mut clock, &mut ids),
             None => return,
         }
     }
@@ -210,7 +230,7 @@ impl Clock {
     }
 }
 
-fn serve_connection(shared: &Shared, stream: TcpStream, peer: SocketAddr, clock: &mut Clock) {
+fn serve_connection(shared: &Shared, stream: TcpStream, peer: SocketAddr, clock: &mut Clock, ids: &mut Ids) {
     let config = &shared.config;
     if stream.set_write_timeout(Some(config.write_timeout)).is_err() {
         return;
@@ -252,9 +272,9 @@ fn serve_connection(shared: &Shared, stream: TcpStream, peer: SocketAddr, clock:
             }
         };
         served += 1;
-        let started = Instant::now();
+        let started = if config.access_log { Some(Instant::now()) } else { None };
         request.peer = Some(peer);
-        request.id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+        request.id = ids.take();
 
         let response = match request.header("host") {
             Some(host) if !config.host_allowed(host) => Response::error(421, "this server does not answer for that host"),
@@ -290,7 +310,10 @@ fn serve_connection(shared: &Shared, stream: TcpStream, peer: SocketAddr, clock:
                 request.path,
                 response.status,
                 response.body.len(),
-                started.elapsed().as_micros()
+                match started {
+                    Some(started) => started.elapsed().as_micros(),
+                    None => 0,
+                }
             );
         }
         if written.is_err() || !keep_alive {
@@ -370,7 +393,8 @@ mod tests {
         let reply = exchange(address, b"GET /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(reply.ends_with("\r\n\r\nx"));
-        assert!(reply.contains("\r\nX-Request-Id: 1\r\n"));
+        // The first id of one of the two workers.
+        assert!(reply.contains("\r\nX-Request-Id: 1\r\n") || reply.contains("\r\nX-Request-Id: 2\r\n"));
         running.shutdown();
         assert!(TcpStream::connect(address).is_err());
     }

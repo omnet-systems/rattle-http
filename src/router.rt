@@ -5,7 +5,7 @@
 //! patterns match, the one with the most literal segments leftmost wins, so
 //! `/notes/new` beats `/notes/:id`, which beats `/notes/*rest`.
 
-use super::encoding::percent_decode;
+use super::encoding::{find_byte, percent_decode};
 use super::method::Method;
 use super::request::Request;
 use super::response::Response;
@@ -88,9 +88,20 @@ impl Router {
     }
 
     pub fn find(&self, method: Method, raw_path: &str) -> Found<'_> {
-        let segments = match split_path(raw_path) {
-            Some(segments) => segments,
-            None => return Found::BadPath,
+        // Without a `%`, decoding changes nothing, so the segments are slices
+        // of the path itself and nothing is allocated for them.
+        let decoded: Vec<String>;
+        let segments: Vec<&str> = if find_byte(raw_path.as_bytes(), 0, raw_path.len(), b'%') < raw_path.len() {
+            decoded = match split_path(raw_path) {
+                Some(segments) => segments,
+                None => return Found::BadPath,
+            };
+            decoded.iter().map(|segment: &String| segment.as_str()).collect()
+        } else {
+            match split_raw(raw_path) {
+                Some(segments) => segments,
+                None => return Found::BadPath,
+            }
         };
         let mut best: Option<&Route> = None;
         for route in self.routes.iter() {
@@ -109,7 +120,7 @@ impl Router {
             Some(route) => route,
             None => return Found::NotFound,
         };
-        let params = params_of(&route.segments, segments);
+        let params = params_of(&route.segments, &segments);
         for (routed, handler) in route.handlers.iter() {
             if *routed == method {
                 return Found::Handler(handler, params);
@@ -219,13 +230,32 @@ pub fn split_path(raw_path: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
+/// The segments of a path that has no `%`, as slices of it, under the same
+/// rules as `split_path`.
+fn split_raw(raw_path: &str) -> Option<Vec<&str>> {
+    let mut segments: Vec<&str> = Vec::new();
+    if raw_path == "/" || raw_path == "*" {
+        return Some(segments);
+    }
+    if !raw_path.starts_with('/') {
+        return None;
+    }
+    for piece in raw_path[1..].split('/') {
+        if piece == "." || piece == ".." || piece.contains('\0') {
+            return None;
+        }
+        segments.push(piece);
+    }
+    Some(segments)
+}
+
 /// Whether `pattern` matches `path`, without allocating.
-fn matches(pattern: &[Segment], path: &[String]) -> bool {
+fn matches(pattern: &[Segment], path: &[&str]) -> bool {
     let mut i = 0usize;
     while i < pattern.len() {
         match &pattern[i] {
             Segment::Literal(text) => {
-                if i >= path.len() || path[i] != *text {
+                if i >= path.len() || path[i] != text.as_str() {
                     return false;
                 }
             }
@@ -264,18 +294,16 @@ fn more_specific(a: &[Segment], b: &[Segment]) -> bool {
     a.len() > b.len()
 }
 
-/// The parameters of a pattern that matches `path`, taking the path's
-/// segments.
-fn params_of(pattern: &[Segment], path: Vec<String>) -> Vec<(String, String)> {
+/// The parameters of a pattern that matches `path`.
+fn params_of(pattern: &[Segment], path: &[&str]) -> Vec<(String, String)> {
     let mut params: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
-    let mut path = path;
     while i < pattern.len() {
         match &pattern[i] {
             Segment::Literal(_) => {}
             Segment::Param(name) => {
                 if i < path.len() {
-                    params.push((name.clone(), std::mem::take(&mut path[i])));
+                    params.push((name.clone(), String::from(path[i])));
                 }
             }
             Segment::Rest(name) => {
@@ -350,6 +378,18 @@ mod tests {
         assert!(matches!(router.find(Method::Get, "/%2e%2e/a"), Found::BadPath));
         assert!(matches!(router.find(Method::Get, "/%zz"), Found::BadPath));
         assert!(matches!(router.find(Method::Get, "/a%00"), Found::BadPath));
+    }
+
+    #[test]
+    fn splits_plain_paths_like_decoding() {
+        let paths = ["/", "*", "", "a", "/a", "/a/", "//", "/a/b/c", "/./a", "/a/..", "/.a/b..", "/a+b/~c"];
+        for path in paths.iter() {
+            let raw: Option<Vec<String>> = match split_raw(path) {
+                Some(pieces) => Some(pieces.iter().map(|piece: &&str| String::from(*piece)).collect()),
+                None => None,
+            };
+            assert!(raw == split_path(path));
+        }
     }
 
     #[test]

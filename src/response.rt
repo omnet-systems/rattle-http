@@ -134,81 +134,78 @@ impl Response {
         } else {
             self.status
         };
+        let reason = reason(status);
+        out.reserve(320 + reason.len() + self.body.len() + 64 * self.headers.len());
         out.extend_from_slice(b"HTTP/1.1 ");
-        out.extend_from_slice(status.to_string().as_bytes());
+        // Three digits, since 200 <= status <= 599.
+        out.push(b'0' + (status / 100) as u8);
+        out.push(b'0' + (status / 10 % 10) as u8);
+        out.push(b'0' + (status % 10) as u8);
         out.push(b' ');
-        out.extend_from_slice(reason(status).as_bytes());
+        out.extend_from_slice(reason.as_bytes());
         out.extend_from_slice(b"\r\n");
-        let mut has_type = false;
-        let mut has_cache = false;
-        let mut has_policy = false;
-        let mut has_frame = false;
-        let mut has_sniff = false;
-        let mut has_referrer = false;
-        let mut has_resource = false;
+        let mut set = 0u8;
+        let mut content_type: Option<&str> = None;
         for (name, value) in self.headers.iter() {
             if !is_token(name) || !is_field_value(value) || is_reserved(name) {
                 continue;
             }
-            let lower = name.to_ascii_lowercase();
-            match lower.as_str() {
-                "content-type" => has_type = true,
-                "cache-control" => has_cache = true,
-                "content-security-policy" => has_policy = true,
-                "x-frame-options" => has_frame = true,
-                "x-content-type-options" => has_sniff = true,
-                "referrer-policy" => has_referrer = true,
-                "cross-origin-resource-policy" => has_resource = true,
-                _ => {}
+            let default = default_header(name);
+            set |= default;
+            if default == CONTENT_TYPE && content_type.is_none() {
+                content_type = Some(value.trim());
             }
             push_header(out, name, value.trim());
         }
         let bodiless = status == 204 || status == 304;
-        if !has_type && !bodiless && !self.body.is_empty() {
-            push_header(out, "Content-Type", "application/octet-stream");
+        if set & CONTENT_TYPE == 0 && !bodiless && !self.body.is_empty() {
+            out.extend_from_slice(b"Content-Type: application/octet-stream\r\n");
         }
-        if !has_sniff {
-            push_header(out, "X-Content-Type-Options", "nosniff");
+        if set & SNIFF == 0 {
+            out.extend_from_slice(b"X-Content-Type-Options: nosniff\r\n");
         }
-        if !has_frame {
-            push_header(out, "X-Frame-Options", "DENY");
+        if set & FRAME == 0 {
+            out.extend_from_slice(b"X-Frame-Options: DENY\r\n");
         }
-        if !has_referrer {
-            push_header(out, "Referrer-Policy", "no-referrer");
+        if set & REFERRER == 0 {
+            out.extend_from_slice(b"Referrer-Policy: no-referrer\r\n");
         }
-        if !has_resource {
-            push_header(out, "Cross-Origin-Resource-Policy", "same-origin");
+        if set & RESOURCE == 0 {
+            out.extend_from_slice(b"Cross-Origin-Resource-Policy: same-origin\r\n");
         }
-        if !has_policy {
-            let is_html = match self.header("content-type") {
-                Some(kind) => kind.to_ascii_lowercase().starts_with("text/html"),
+        if set & POLICY == 0 {
+            let is_html = match content_type {
+                Some(kind) => kind.len() >= 9 && kind.as_bytes()[..9].eq_ignore_ascii_case(b"text/html"),
                 None => false,
             };
-            let policy = if is_html {
-                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            if is_html {
+                out.extend_from_slice(b"Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n");
             } else {
-                "default-src 'none'; frame-ancestors 'none'"
-            };
-            push_header(out, "Content-Security-Policy", policy);
+                out.extend_from_slice(b"Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n");
+            }
         }
-        if !has_cache {
-            push_header(out, "Cache-Control", "no-store");
+        if set & CACHE == 0 {
+            out.extend_from_slice(b"Cache-Control: no-store\r\n");
         }
         if !frame.date.is_empty() {
             push_header(out, "Date", frame.date);
         }
         if frame.request_id != 0 {
-            push_header(out, "X-Request-Id", &frame.request_id.to_string());
+            out.extend_from_slice(b"X-Request-Id: ");
+            push_decimal(out, frame.request_id);
+            out.extend_from_slice(b"\r\n");
         }
         if !bodiless {
-            push_header(out, "Content-Length", &self.body.len().to_string());
+            out.extend_from_slice(b"Content-Length: ");
+            push_decimal(out, self.body.len() as u64);
+            out.extend_from_slice(b"\r\n");
         }
         if frame.keep_alive {
             if frame.announce_keep_alive {
-                push_header(out, "Connection", "keep-alive");
+                out.extend_from_slice(b"Connection: keep-alive\r\n");
             }
         } else {
-            push_header(out, "Connection", "close");
+            out.extend_from_slice(b"Connection: close\r\n");
         }
         out.extend_from_slice(b"\r\n");
         if frame.include_body && !bodiless {
@@ -249,9 +246,53 @@ fn push_header(out: &mut Vec<u8>, name: &str, value: &str) {
     out.extend_from_slice(b"\r\n");
 }
 
+/// Appends `value` in decimal. A u64 has at most 20 digits; they come out
+/// lowest first, into the end of a buffer.
+pub fn push_decimal(out: &mut Vec<u8>, value: u64) {
+    let mut digits = [0u8; 20];
+    let mut at = 20usize;
+    let mut rest = value;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+// Bits for the headers that the server adds unless the handler set them.
+const CONTENT_TYPE: u8 = 1;
+const CACHE: u8 = 2;
+const POLICY: u8 = 4;
+const FRAME: u8 = 8;
+const SNIFF: u8 = 16;
+const REFERRER: u8 = 32;
+const RESOURCE: u8 = 64;
+
+/// The bit of the default that a header `name` replaces, or 0. Only
+/// `x-frame-options` and `referrer-policy` share a length, so a length test
+/// leaves at most two comparisons.
+fn default_header(name: &str) -> u8 {
+    match name.len() {
+        12 if name.eq_ignore_ascii_case("content-type") => CONTENT_TYPE,
+        13 if name.eq_ignore_ascii_case("cache-control") => CACHE,
+        15 if name.eq_ignore_ascii_case("x-frame-options") => FRAME,
+        15 if name.eq_ignore_ascii_case("referrer-policy") => REFERRER,
+        22 if name.eq_ignore_ascii_case("x-content-type-options") => SNIFF,
+        23 if name.eq_ignore_ascii_case("content-security-policy") => POLICY,
+        28 if name.eq_ignore_ascii_case("cross-origin-resource-policy") => RESOURCE,
+        _ => 0,
+    }
+}
+
+/// Whether only the server may set a header `name`: one of `RESERVED`,
+/// found by comparing only against names of the same length.
 fn is_reserved(name: &str) -> bool {
     for reserved in RESERVED.iter() {
-        if name.eq_ignore_ascii_case(reserved) {
+        if reserved.len() == name.len() && name.eq_ignore_ascii_case(reserved) {
             return true;
         }
     }
@@ -451,6 +492,41 @@ mod tests {
 
     fn wire(response: &Response) -> String {
         String::from_utf8(response.encode(true)).ok().unwrap()
+    }
+
+    #[test]
+    fn writes_decimals() {
+        let values = [0u64, 7, 9, 10, 99, 100, 12345, 1_000_000_007, u64::MAX];
+        for value in values.iter() {
+            let mut out: Vec<u8> = Vec::new();
+            push_decimal(&mut out, *value);
+            assert!(out == value.to_string().into_bytes());
+        }
+    }
+
+    #[test]
+    fn classifies_header_names() {
+        let defaults = [
+            ("Content-Type", CONTENT_TYPE),
+            ("cache-control", CACHE),
+            ("Content-Security-Policy", POLICY),
+            ("X-Frame-Options", FRAME),
+            ("X-Content-Type-Options", SNIFF),
+            ("Referrer-Policy", REFERRER),
+            ("Cross-Origin-Resource-Policy", RESOURCE),
+            ("Content-Typf", 0),
+            ("Referrer-Polic", 0),
+            ("", 0),
+        ];
+        for (name, bit) in defaults.iter() {
+            assert!(default_header(name) == *bit);
+        }
+        for name in RESERVED.iter() {
+            assert!(is_reserved(name));
+            assert!(is_reserved(&name.to_ascii_uppercase()));
+        }
+        assert!(!is_reserved("x-request-ix"));
+        assert!(!is_reserved("dates"));
     }
 
     #[test]

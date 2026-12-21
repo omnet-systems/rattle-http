@@ -165,21 +165,175 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 
 /// Whether `text` is an RFC 9110 token, as a method or a header name must be.
 pub fn is_token(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(is_token_byte)
+    !text.is_empty() && all_token_bytes(text.as_bytes())
 }
 
+const TOKEN: u8 = 1;
+const HOST: u8 = 2;
+
+/// The classes of each byte: `TOKEN` for RFC 9110's `tchar`, that is
+/// letters, digits and ``!#$%&'*+-.^_`|~``, and `HOST` for the bytes
+/// `is_host` allows, letters, digits and `.-:[]_`. A table makes each test
+/// one load; the tests check all 256 entries against those definitions.
+static CLASSES: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 3, 3, 0,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 0, 0, 0, 0, 0,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 0, 2, 1, 3,
+    1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 1, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 pub fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+    CLASSES[byte as usize] & TOKEN != 0
+}
+
+/// Whether every byte is a `tchar`, without branching on each one.
+pub fn all_token_bytes(bytes: &[u8]) -> bool {
+    let mut all = TOKEN;
+    for byte in bytes.iter() {
+        all &= CLASSES[*byte as usize];
+    }
+    all & TOKEN != 0
+}
+
+pub fn is_host_byte(byte: u8) -> bool {
+    CLASSES[byte as usize] & HOST != 0
+}
+
+/// A byte of a header value: tab, a visible character or a space, or any
+/// byte from 0x80, which `is_field_value` leaves to UTF-8 to judge.
+pub fn is_field_byte(byte: u8) -> bool {
+    byte == b'\t' || (byte >= 0x20 && byte != 0x7f)
 }
 
 /// Whether a header value has only visible characters, spaces and tabs.
 pub fn is_field_value(text: &str) -> bool {
-    text.bytes().all(|b: u8| b == b'\t' || (b >= 0x20 && b != 0x7f))
+    all_field_bytes(text.as_bytes())
+}
+
+/// Whether every byte passes `is_field_byte`. The same test, written without
+/// branches so that the compiler can check many bytes at once.
+pub fn all_field_bytes(bytes: &[u8]) -> bool {
+    let mut bad = 0u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        bad |= ((byte < 0x20) & (byte != b'\t')) as u8 | (byte == 0x7f) as u8;
+        i += 1;
+    }
+    bad == 0
+}
+
+/// The position of the first `target` in `bytes[from..to]`, or `to`.
+/// Sixteen bytes at a time first: a block is skipped when a branch-free test
+/// finds no `target` in it, and the first block with one is searched byte by
+/// byte. Up to 8 times faster than a plain loop.
+pub fn find_byte(bytes: &[u8], from: usize, to: usize, target: u8) -> usize {
+    let to = if to > bytes.len() { bytes.len() } else { to };
+    let mut i = from;
+    while i + 16 <= to {
+        let block = &bytes[i..i + 16];
+        let mut hit = false;
+        for byte in block.iter() {
+            hit |= *byte == target;
+        }
+        if hit {
+            break;
+        }
+        i += 16;
+    }
+    while i < to {
+        if bytes[i] == target {
+            return i;
+        }
+        i += 1;
+    }
+    to
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_bytes_like_a_plain_loop() {
+        // Every placement of up to two targets in buffers up to 34 bytes (two blocks and a tail),
+        // searched from every start to every end.
+        let mut length = 0usize;
+        while length <= 34 {
+            let mut first = 0usize;
+            while first <= length {
+                let mut second = first;
+                while second <= length {
+                    let mut bytes = vec![b'a'; length];
+                    if first < length {
+                        bytes[first] = b'\n';
+                    }
+                    if second < length {
+                        bytes[second] = b'\n';
+                    }
+                    let mut from = 0usize;
+                    while from <= length {
+                        let mut to = from;
+                        while to <= length + 1 {
+                            let end = if to > length { length } else { to };
+                            let mut expected = from;
+                            while expected < end && bytes[expected] != b'\n' {
+                                expected += 1;
+                            }
+                            assert!(find_byte(&bytes, from, to, b'\n') == expected);
+                            to += 1;
+                        }
+                        from += 1;
+                    }
+                    second += 1;
+                }
+                first += 1;
+            }
+            length += 1;
+        }
+    }
+
+    #[test]
+    fn checks_field_bytes_like_the_definition() {
+        let mut byte = 0u32;
+        while byte < 256 {
+            let b = byte as u8;
+            let spec = b == b'\t' || (b >= 0x20 && b != 0x7f);
+            assert!(is_field_byte(b) == spec);
+            // Alone and in the middle of a long run, past the first block.
+            assert!(all_field_bytes(&[b]) == spec);
+            let mut long = vec![b'x'; 40];
+            long[33] = b;
+            assert!(all_field_bytes(&long) == spec);
+            byte += 1;
+        }
+    }
+
+    #[test]
+    fn byte_sets_match_their_definitions() {
+        let mut byte = 0u32;
+        while byte < 256 {
+            let b = byte as u8;
+            let token = b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            let host = b.is_ascii_alphanumeric() || b".-:[]_".contains(&b);
+            assert!(is_token_byte(b) == token);
+            assert!(is_host_byte(b) == host);
+            assert!(all_token_bytes(&[b'a', b, b'z']) == token);
+            byte += 1;
+        }
+    }
 
     #[test]
     fn decodes_percent_escapes() {

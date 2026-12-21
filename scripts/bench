@@ -83,7 +83,7 @@ def free_port():
 
 
 def rattle_build(main, output):
-    """Builds a one-crate dialect program with Rattle at -O3, on the standard library that
+    """Builds a one-crate dialect program with Rattle at -O3 --whole-program, on the standard library that
     scripts/build cached in build/std."""
     root = Path(os.environ["RATTLE_ROOT"]).resolve()
     compiler = Path(os.environ.get("RATTLE_COMPILER", root / "build/rattle")).resolve()
@@ -92,7 +92,7 @@ def rattle_build(main, output):
               ("alloc", ",core,global"), ("heap", ",core,access,os"),
               ("std", ",core,access,alloc,global,heap,os")]
     output.parent.mkdir(parents=True, exist_ok=True)
-    run([str(compiler), "build", "--unproved", "-O3", "--crate-name", "app", "--output", str(output),
+    run([str(compiler), "build", "--unproved", "-O3", "--whole-program", "--crate-name", "app", "--output", str(output),
          "--library-crates", ",".join(name for name, _ in crates)]
         + [f"{name}={std}/{name}.rti{deps}" for name, deps in crates]
         + [f"app={main},core,std"], cwd=root)
@@ -108,7 +108,7 @@ def build_all(only):
     run([str(ROOT / "scripts/build"), "--no-tests"], stdout=subprocess.DEVNULL)
     servers["rattle-http"] = (
         lambda port, scratch: [str(ROOT / "build/server"), str(port), "--quiet"],
-        "this repository, built by Rattle at -O3 (`--unproved`)",
+        "this repository, built by Rattle at -O3 --whole-program (`--unproved`)",
     )
 
     # The first version, before this rewrite: one request per connection.
@@ -122,7 +122,7 @@ def build_all(only):
         rattle_build(v0 / "src/main.rt", v0 / "build/server")
     servers["rattle-http v0"] = (
         lambda port, scratch: [str(v0 / "build/server"), str(port)],
-        "commit 066f470, before this rewrite, built by Rattle at -O3: one connection at a time, no keep-alive",
+        "commit 066f470, before this rewrite, built by Rattle at -O3 --whole-program: one connection at a time, no keep-alive",
     )
 
     if shutil.which("cargo"):

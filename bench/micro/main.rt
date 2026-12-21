@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+
+//! Times the server's work per request, without the network: parsing a
+//! request from memory, dispatching it, and encoding the response. One
+//! thread, so it barely disturbs other work on the machine.
+//!
+//! Usage: micro [ROUNDS], 1,000,000 by default.
+
+use rattle_http::parse::{Buffer, Wire, read_request};
+use rattle_http::response::Frame;
+use rattle_http::{App, Config, Request, Response, json};
+use std::time::{Duration, Instant};
+
+/// Replays one request forever.
+struct Replay {
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl Wire for Replay {
+    fn read_some(&mut self, buffer: &mut [u8], _timeout: Duration) -> std::io::Result<usize> {
+        if self.at >= self.data.len() {
+            self.at = 0;
+        }
+        let rest = self.data.len() - self.at;
+        let count = if rest < buffer.len() { rest } else { buffer.len() };
+        buffer[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+
+    fn write_all_bytes(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn app() -> App {
+    let mut app = App::new();
+    let patterns = ["/health", "/a", "/b/:id", "/c/*rest", "/notes", "/notes/:id", "/hello/:name"];
+    for pattern in patterns.iter() {
+        app.get(pattern, |_request: &Request| Response::text(200, "x"));
+    }
+    app.get("/plaintext", |_request: &Request| Response::text(200, "Hello, World!"));
+    app.get("/json", |_request: &Request| {
+        Response::json(200, &json::object().with("message", "Hello, World!"))
+    });
+    app
+}
+
+fn measure(app: &App, request: &[u8], rounds: u64) -> [u128; 3] {
+    let config = Config::default();
+    let mut wire = Replay { data: request.to_vec(), at: 0 };
+    let mut buffer = Buffer::new();
+    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    let mut totals = [0u128; 3];
+    let mut round = 0u64;
+    while round < rounds {
+        let started = Instant::now();
+        let mut parsed = match read_request(&mut wire, &mut buffer, &config, Duration::from_secs(1)) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                eprintln!("the request didn't parse");
+                std::process::exit(1);
+            }
+        };
+        let read = Instant::now();
+        let response = app.dispatch(&mut parsed);
+        let keep_alive = parsed.wants_keep_alive();
+        let dispatched = Instant::now();
+        out.clear();
+        let frame = Frame {
+            include_body: true,
+            keep_alive,
+            announce_keep_alive: false,
+            date: "Mon, 21 Dec 2026 16:00:00 GMT",
+            request_id: round + 1,
+        };
+        response.encode_into(&mut out, &frame);
+        let encoded = Instant::now();
+        totals[0] += (read - started).as_nanos();
+        totals[1] += (dispatched - read).as_nanos();
+        totals[2] += (encoded - dispatched).as_nanos();
+        round += 1;
+    }
+    totals
+}
+
+fn main() {
+    let rounds = match std::env::args().nth(1) {
+        Some(text) => text.parse::<u64>().unwrap_or(1_000_000),
+        None => 1_000_000,
+    };
+    let app = app();
+    let cases: [(&str, &[u8]); 2] = [
+        ("plaintext", b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\nUser-Agent: micro\r\nAccept: */*\r\n\r\n"),
+        (
+            "browser-like json",
+            b"GET /json?x=1 HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: gzip, deflate, br\r\nCookie: session=0123456789abcdef; theme=dark\r\nConnection: keep-alive\r\n\r\n",
+        ),
+    ];
+    for (name, request) in cases.iter() {
+        // A warmup round, then the measured one.
+        let _ = measure(&app, request, rounds / 10 + 1);
+        let totals = measure(&app, request, rounds);
+        let per = |total: u128| total / rounds as u128;
+        println!(
+            "{:18} parse {:5} ns  dispatch {:5} ns  encode {:5} ns  total {:5} ns",
+            name,
+            per(totals[0]),
+            per(totals[1]),
+            per(totals[2]),
+            per(totals[0] + totals[1] + totals[2])
+        );
+    }
+}

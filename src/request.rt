@@ -219,7 +219,10 @@ impl Request {
     pub fn wants_keep_alive(&self) -> bool {
         let mut close = false;
         let mut keep = false;
-        for value in self.header_values("connection") {
+        for (key, value) in self.headers.iter() {
+            if !key.eq_ignore_ascii_case("connection") {
+                continue;
+            }
             for token in value.split(',') {
                 let token = token.trim();
                 if token.eq_ignore_ascii_case("close") {

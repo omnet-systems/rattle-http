@@ -7,7 +7,7 @@
 //! other than `chunked`, bare line feeds and folded header lines.
 
 use super::config::Config;
-use super::encoding::{hex_value, is_field_value, is_token};
+use super::encoding::{all_field_bytes, all_token_bytes, find_byte, hex_value, is_field_value, is_host_byte, is_token};
 use super::method::Method;
 use super::request::Request;
 use super::response::Response;
@@ -228,18 +228,74 @@ impl Buffer {
 /// The position just past the first `\r\n\r\n` at or after `from`.
 pub fn find_head_end(bytes: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
-    while i + 4 <= bytes.len() {
-        if bytes[i + 3] != b'\n' {
-            // Skip ahead: the delimiter can't end before the next `\n`.
-            i += if bytes[i + 3] == b'\r' { 1 } else { 4 };
-            continue;
+    loop {
+        // The delimiter ends in a `\n`, so only a `\n` needs a closer look.
+        i = find_byte(bytes, i, bytes.len(), b'\n');
+        if i >= bytes.len() {
+            return None;
         }
-        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' && bytes[i + 2] == b'\r' {
-            return Some(i + 4);
+        if i >= 3 && bytes[i - 1] == b'\r' && bytes[i - 2] == b'\n' && bytes[i - 3] == b'\r' {
+            return Some(i + 1);
         }
         i += 1;
     }
-    None
+}
+
+/// What scanning a head for its end found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeadScan {
+    /// The head ends just before this position.
+    End(usize),
+    /// A `\n` without a `\r` before it.
+    BareLineFeed,
+    /// Neither yet.
+    More,
+}
+
+/// Scans `bytes[from..]` for the blank line that ends a head, refusing any
+/// bare line feed on the way. One look at each byte does both: every `\n`
+/// gets checked for the `\r` before it, so when a `\n` at `i` follows
+/// `\r\n` at `i - 2`, the `\n` at `i - 2` was checked too, and
+/// `bytes[i - 3..=i]` is `\r\n\r\n`. That needs every `\n` before `from`
+/// to have been checked by an earlier call.
+pub fn scan_head(bytes: &[u8], from: usize) -> HeadScan {
+    let mut i = from;
+    loop {
+        i = find_byte(bytes, i, bytes.len(), b'\n');
+        if i >= bytes.len() {
+            return HeadScan::More;
+        }
+        if i == 0 || bytes[i - 1] != b'\r' {
+            return HeadScan::BareLineFeed;
+        }
+        if i >= 3 && bytes[i - 2] == b'\n' {
+            return HeadScan::End(i + 1);
+        }
+        i += 1;
+    }
+}
+
+/// When the rest of a request has to arrive by. The clock is read only once
+/// the parser has to wait, so a request that arrived whole costs no clock
+/// read. That moves the deadline later by at most the time spent parsing
+/// what had already arrived, which is bounded by `max_head` and
+/// `max_body`.
+struct Deadline {
+    timeout: Duration,
+    at: Option<Instant>,
+}
+
+impl Deadline {
+    fn get(&mut self) -> Instant {
+        match self.at {
+            Some(at) => at,
+            None => {
+                let at = Instant::now() + self.timeout;
+                self.at = Some(at);
+                at
+            }
+        }
+    }
 }
 
 /// Reads one request. `idle` bounds the wait for its first byte, and
@@ -260,7 +316,10 @@ pub fn read_request<W: Wire>(
             Err(error) => return Err(error),
         }
     }
-    let deadline = Instant::now() + config.request_timeout;
+    let mut deadline = Deadline {
+        timeout: config.request_timeout,
+        at: None,
+    };
 
     // RFC 9112 asks servers to ignore empty lines before a request.
     let mut skipped = 0usize;
@@ -275,7 +334,7 @@ pub fn read_request<W: Wire>(
             continue;
         }
         if pending.is_empty() || (pending.len() == 1 && pending[0] == b'\r') {
-            match buffer.fill(wire, config.max_head, deadline)? {
+            match buffer.fill(wire, config.max_head, deadline.get())? {
                 0 => return Err(ParseError::Closed),
                 _ => continue,
             }
@@ -283,33 +342,22 @@ pub fn read_request<W: Wire>(
         break;
     }
 
+    // A bare line feed is refused as soon as it arrives, rather than after
+    // waiting for a CRLF CRLF that a client using LF alone never sends.
     let mut scanned = 0usize;
-    let mut checked = 0usize;
     let head_length = loop {
         let pending = buffer.pending();
-        let found = find_head_end(pending, scanned);
-        // Refuse a bare line feed as soon as it arrives, rather than wait
-        // for a CRLF CRLF that a client using LF alone never sends.
-        let limit = match found {
-            Some(end) => end,
-            None => pending.len(),
-        };
-        while checked < limit {
-            if pending[checked] == b'\n' && (checked == 0 || pending[checked - 1] != b'\r') {
-                return Err(ParseError::BadRequest("bare line feed"));
-            }
-            checked += 1;
-        }
-        if let Some(end) = found {
-            break end;
+        match scan_head(pending, scanned) {
+            HeadScan::End(end) => break end,
+            HeadScan::BareLineFeed => return Err(ParseError::BadRequest("bare line feed")),
+            HeadScan::More => {}
         }
         if pending.len() >= config.max_head {
             return Err(ParseError::HeadTooLarge);
         }
-        // A delimiter split across reads starts in the last three bytes.
-        scanned = pending.len().saturating_sub(3);
+        scanned = pending.len();
         let room = config.max_head - pending.len();
-        if buffer.fill(wire, room, deadline)? == 0 {
+        if buffer.fill(wire, room, deadline.get())? == 0 {
             return Err(ParseError::BadRequest("connection closed mid-request"));
         }
     };
@@ -324,13 +372,13 @@ pub fn read_request<W: Wire>(
             if head.expects_continue && length > 0 && buffer.pending().len() < length {
                 send_continue(wire)?;
             }
-            read_exact_body(wire, buffer, length, deadline)?
+            read_exact_body(wire, buffer, length, &mut deadline)?
         }
         Framing::Chunked => {
             if head.expects_continue && buffer.is_empty() {
                 send_continue(wire)?;
             }
-            read_chunked_body(wire, buffer, config, deadline)?
+            read_chunked_body(wire, buffer, config, &mut deadline)?
         }
     };
 
@@ -359,11 +407,11 @@ fn read_exact_body<W: Wire>(
     wire: &mut W,
     buffer: &mut Buffer,
     length: usize,
-    deadline: Instant,
+    deadline: &mut Deadline,
 ) -> Result<Vec<u8>, ParseError> {
     while buffer.pending().len() < length {
         let missing = length - buffer.pending().len();
-        if buffer.fill(wire, missing, deadline)? == 0 {
+        if buffer.fill(wire, missing, deadline.get())? == 0 {
             return Err(ParseError::BadRequest("body shorter than Content-Length"));
         }
     }
@@ -378,7 +426,7 @@ fn read_line<W: Wire>(
     wire: &mut W,
     buffer: &mut Buffer,
     most: usize,
-    deadline: Instant,
+    deadline: &mut Deadline,
 ) -> Result<Vec<u8>, ParseError> {
     let mut scanned = 0usize;
     loop {
@@ -399,7 +447,7 @@ fn read_line<W: Wire>(
             return Err(ParseError::BadRequest("chunk line too long"));
         }
         scanned = pending.len();
-        if buffer.fill(wire, most + 2, deadline)? == 0 {
+        if buffer.fill(wire, most + 2, deadline.get())? == 0 {
             return Err(ParseError::BadRequest("connection closed mid-body"));
         }
     }
@@ -410,7 +458,7 @@ fn read_chunked_body<W: Wire>(
     wire: &mut W,
     buffer: &mut Buffer,
     config: &Config,
-    deadline: Instant,
+    deadline: &mut Deadline,
 ) -> Result<Vec<u8>, ParseError> {
     let mut body: Vec<u8> = Vec::new();
     loop {
@@ -501,118 +549,215 @@ pub fn parse_chunk_size(line: &[u8]) -> Result<usize, ParseError> {
     Ok(size)
 }
 
-/// Parses a decimal length with no sign and at most 18 digits.
-fn parse_length(text: &str) -> Option<usize> {
+/// Parses a decimal length with no sign and at most 18 digits, so below
+/// 10^18 < 2^63: it can't overflow.
+fn parse_length(text: &[u8]) -> Option<usize> {
     if text.is_empty() || text.len() > 18 {
         return None;
     }
     let mut value = 0usize;
-    for byte in text.bytes() {
+    for byte in text.iter() {
         if !byte.is_ascii_digit() {
             return None;
         }
-        value = value * 10 + (byte - b'0') as usize;
+        value = value * 10 + (*byte - b'0') as usize;
     }
     Some(value)
 }
 
-fn trim_whitespace(text: &str) -> &str {
-    text.trim_matches(|c: char| c == ' ' || c == '\t')
+/// `bytes[from..to]` without spaces and tabs at either end, as a range.
+fn trim_range(bytes: &[u8], from: usize, to: usize) -> (usize, usize) {
+    let mut start = from;
+    let mut end = to;
+    while start < end && (bytes[start] == b' ' || bytes[start] == b'\t') {
+        start += 1;
+    }
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    (start, end)
 }
 
 /// Whether `host` looks like a `Host` value: a name or address and a port.
-fn is_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.bytes().all(|b: u8| {
-            b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':' || b == b'[' || b == b']' || b == b'_'
-        })
+fn is_host(host: &[u8]) -> bool {
+    !host.is_empty() && host.iter().all(|b: &u8| is_host_byte(*b))
+}
+
+/// The headers that the parser acts on itself.
+#[derive(PartialEq, Eq)]
+enum Known {
+    Host,
+    ContentLength,
+    TransferEncoding,
+    Expect,
+    Other,
+}
+
+/// Which header a lowercase name is. Lengths differ, so one length test
+/// leaves one comparison.
+fn known(name: &str) -> Known {
+    match name.len() {
+        4 if name == "host" => Known::Host,
+        6 if name == "expect" => Known::Expect,
+        14 if name == "content-length" => Known::ContentLength,
+        17 if name == "transfer-encoding" => Known::TransferEncoding,
+        _ => Known::Other,
+    }
+}
+
+/// The end of the line that starts at `from`, that is the position of its
+/// `\r`, given that it ends in `\r\n`.
+fn line_end(bytes: &[u8], from: usize) -> Result<usize, ParseError> {
+    let i = find_byte(bytes, from, bytes.len(), b'\n');
+    if i >= bytes.len() {
+        return Err(ParseError::BadRequest("head doesn't end in a blank line"));
+    }
+    if i == from || bytes[i - 1] != b'\r' {
+        return Err(ParseError::BadRequest("bare line feed"));
+    }
+    Ok(i - 1)
+}
+
+/// Whether `byte` is neither a field byte nor `\r` nor `\n`.
+fn is_stray(byte: u8) -> u8 {
+    ((byte < 0x20) & (byte != b'\t') & (byte != b'\r') & (byte != b'\n')) as u8 | (byte == 0x7f) as u8
+}
+
+/// Whether every byte of a head is a field byte, `\r` or `\n`, and every
+/// `\r` and `\n` sits in a `\r\n` pair. One pass over the whole head, without
+/// branches, then stands in for checking each header value: lines end at a
+/// pair, so no `\r` or `\n` is inside a line, and a value, which lies inside
+/// a line, holds only field bytes.
+///
+/// The pairing is one equivalence per neighbouring pair of bytes:
+/// `bytes[i]` is `\r` exactly when `bytes[i + 1]` is `\n`. Then a `\r` before
+/// the last byte is followed by a `\n`, and a `\n` after the first byte
+/// follows a `\r`; the two ends are checked on their own. Conversely, if
+/// every `\r` and `\n` is paired, each equivalence holds.
+fn is_clean(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let last = bytes.len() - 1;
+    let mut bad = ((bytes[0] == b'\n') | (bytes[last] == b'\r')) as u8 | is_stray(bytes[last]);
+    let mut i = 0usize;
+    while i < last {
+        let byte = bytes[i];
+        bad |= is_stray(byte) | ((byte == b'\r') != (bytes[i + 1] == b'\n')) as u8;
+        i += 1;
+    }
+    bad == 0
 }
 
 /// Parses the request line and headers, which end with the blank line.
 pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
+    // Checked once, so that every slice below that starts and ends at ASCII
+    // bytes is text too.
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => return Err(ParseError::BadRequest("request head is not UTF-8")),
     };
-    let mut lines = text.split("\r\n");
-    let request_line = match lines.next() {
-        Some(line) => line,
-        None => return Err(ParseError::BadRequest("missing request line")),
-    };
-    let mut parts = request_line.split(' ');
-    let method_text = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("");
-    if parts.next().is_some() || !is_token(method_text) || target.is_empty() {
+
+    let clean = is_clean(bytes);
+
+    // The request line: method SP target SP version.
+    let line = line_end(bytes, 0)?;
+    let first_space = find_byte(bytes, 0, line, b' ');
+    let target_start = first_space + 1;
+    let second_space = find_byte(bytes, target_start, line, b' ');
+    if second_space >= line {
+        return Err(ParseError::BadRequest("malformed request line"));
+    }
+    let method_bytes = &bytes[..first_space];
+    let version = &bytes[second_space + 1..line];
+    if method_bytes.is_empty()
+        || !all_token_bytes(method_bytes)
+        || second_space == target_start
+        || version.contains(&b' ')
+    {
         return Err(ParseError::BadRequest("malformed request line"));
     }
     let minor_version = match version {
-        "HTTP/1.1" => 1u8,
-        "HTTP/1.0" => 0u8,
+        b"HTTP/1.1" => 1u8,
+        b"HTTP/1.0" => 0u8,
         _ => {
-            let bytes = version.as_bytes();
-            if bytes.len() == 8
-                && version.starts_with("HTTP/")
-                && bytes[5].is_ascii_digit()
-                && bytes[6] == b'.'
-                && bytes[7].is_ascii_digit()
+            if version.len() == 8
+                && version.starts_with(b"HTTP/")
+                && version[5].is_ascii_digit()
+                && version[6] == b'.'
+                && version[7].is_ascii_digit()
             {
                 return Err(ParseError::BadVersion);
             }
             return Err(ParseError::BadRequest("malformed request line"));
         }
     };
-    let method = Method::parse(method_text);
-    if target.bytes().any(|b: u8| b < 0x21 || b >= 0x7f) {
+    let method = Method::parse(&text[..first_space]);
+
+    // The target: printable ASCII, no fragment, and a query after any `?`.
+    let target = &bytes[target_start..second_space];
+    let mut bad = 0u8;
+    for byte in target.iter() {
+        bad |= (*byte < 0x21) as u8 | (*byte >= 0x7f) as u8;
+    }
+    if bad != 0 {
         return Err(ParseError::BadRequest("target has bad characters"));
     }
-    let is_star = target == "*";
-    if !(target.starts_with('/') || (is_star && method == Method::Options)) {
+    let fragment = find_byte(bytes, target_start, second_space, b'#') < second_space;
+    let question = find_byte(bytes, target_start, second_space, b'?');
+    let is_star = second_space - target_start == 1 && bytes[target_start] == b'*';
+    if !(bytes[target_start] == b'/' || (is_star && method == Method::Options)) {
         return Err(ParseError::BadRequest("target must be an absolute path"));
     }
-    if target.contains('#') {
+    if fragment {
         return Err(ParseError::BadRequest("target has a fragment"));
     }
-    let (path, query) = match target.split_once('?') {
-        Some((path, query)) => (String::from(path), String::from(query)),
-        None => (String::from(target), String::new()),
+    let (path, query) = if question < second_space {
+        (String::from(&text[target_start..question]), String::from(&text[question + 1..second_space]))
+    } else {
+        (String::from(&text[target_start..second_space]), String::new())
     };
 
-    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(8);
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut transfer_encodings = 0usize;
     let mut expects_continue = false;
-    let mut host: Option<String> = None;
-    for line in lines {
-        if line.is_empty() {
-            // The blank line, and the empty piece after it.
-            continue;
+    let mut has_host = false;
+    let mut start = line + 2;
+    loop {
+        let end = line_end(bytes, start)?;
+        if end == start {
+            // The blank line.
+            break;
         }
         if headers.len() >= config.max_headers {
             return Err(ParseError::HeadTooLarge);
         }
-        let (name, value) = match line.split_once(':') {
-            Some(pair) => pair,
-            None => return Err(ParseError::BadRequest("header without a colon")),
-        };
-        // This refuses folded lines and whitespace before the colon too.
-        if !is_token(name) {
+        // The name runs to the first colon. This refuses folded lines and
+        // whitespace before the colon too.
+        let colon = find_byte(bytes, start, end, b':');
+        if colon >= end {
+            return Err(ParseError::BadRequest("header without a colon"));
+        }
+        if colon == start || !all_token_bytes(&bytes[start..colon]) {
             return Err(ParseError::BadRequest("bad header name"));
         }
-        if !is_field_value(value) {
+        if !clean && !all_field_bytes(&bytes[colon + 1..end]) {
             return Err(ParseError::BadRequest("header value has control characters"));
         }
-        let value = trim_whitespace(value);
-        let name = name.to_ascii_lowercase();
-        match name.as_str() {
-            "host" => {
-                if host.is_some() || !is_host(value) {
+        let (value_start, value_end) = trim_range(bytes, colon + 1, end);
+        let value = &bytes[value_start..value_end];
+        let mut name = String::from(&text[start..colon]);
+        name.make_ascii_lowercase();
+        match known(&name) {
+            Known::Host => {
+                if has_host || !is_host(value) {
                     return Err(ParseError::BadRequest("invalid Host"));
                 }
-                host = Some(String::from(value));
+                has_host = true;
             }
-            "content-length" => {
+            Known::ContentLength => {
                 let length = match parse_length(value) {
                     Some(length) => length,
                     None => return Err(ParseError::BadRequest("bad Content-Length")),
@@ -624,26 +769,29 @@ pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
                 }
                 content_length = Some(length);
             }
-            "transfer-encoding" => {
+            Known::TransferEncoding => {
                 transfer_encodings += 1;
-                if !value.eq_ignore_ascii_case("chunked") {
+                if !value.eq_ignore_ascii_case(b"chunked") {
                     return Err(ParseError::NotImplemented("only Transfer-Encoding: chunked"));
                 }
                 chunked = true;
             }
-            "expect" => {
-                if value.eq_ignore_ascii_case("100-continue") {
+            Known::Expect => {
+                if value.eq_ignore_ascii_case(b"100-continue") {
                     expects_continue = true;
                 } else {
                     return Err(ParseError::ExpectationFailed);
                 }
             }
-            _ => {}
+            Known::Other => {}
         }
-        headers.push((name, String::from(value)));
+        // Spaces and tabs are ASCII, so the trimmed value starts and ends on
+        // character boundaries.
+        headers.push((name, String::from(&text[value_start..value_end])));
+        start = end + 2;
     }
 
-    if minor_version == 1 && host.is_none() {
+    if minor_version == 1 && !has_host {
         return Err(ParseError::BadRequest("missing Host"));
     }
     let framing = if chunked {
@@ -812,6 +960,110 @@ pub mod tests {
         assert!(find_head_end(b"\r\n\r\n", 0) == Some(4));
         assert!(find_head_end(b"a\r\r\n\r\n", 0) == Some(6));
         assert!(find_head_end(b"ab\r\n\r", 0) == None);
+    }
+
+    /// What `scan_head` should find, from its definition: the first bare
+    /// line feed if it comes before the end of the head.
+    fn scan_spec(bytes: &[u8]) -> HeadScan {
+        let end = find_head_end(bytes, 0);
+        let limit = match end {
+            Some(end) => end,
+            None => bytes.len(),
+        };
+        let mut i = 0usize;
+        while i < limit {
+            if bytes[i] == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
+                return HeadScan::BareLineFeed;
+            }
+            i += 1;
+        }
+        match end {
+            Some(end) => HeadScan::End(end),
+            None => HeadScan::More,
+        }
+    }
+
+    #[test]
+    fn checks_cleanliness_like_the_definition() {
+        // Every string of up to 7 bytes over `\r`, `\n`, `a`, a tab and a
+        // control byte, against the definition: no byte that isn't a field
+        // byte except in a `\r\n` pair.
+        let alphabet = [b'\r', b'\n', b'a', b'\t', 1u8];
+        let mut length = 0usize;
+        while length <= 7 {
+            let mut count = 1usize;
+            let mut k = 0usize;
+            while k < length {
+                count *= 5;
+                k += 1;
+            }
+            let mut n = 0usize;
+            while n < count {
+                let mut bytes: Vec<u8> = Vec::with_capacity(length);
+                let mut digits = n;
+                let mut k = 0usize;
+                while k < length {
+                    bytes.push(alphabet[digits % 5]);
+                    digits /= 5;
+                    k += 1;
+                }
+                let mut spec = true;
+                let mut i = 0usize;
+                while i < length {
+                    let byte = bytes[i];
+                    let paired = (byte == b'\r' && i + 1 < length && bytes[i + 1] == b'\n')
+                        || (byte == b'\n' && i > 0 && bytes[i - 1] == b'\r');
+                    let field = byte == b'\t' || (byte >= 0x20 && byte != 0x7f);
+                    if !field && !paired {
+                        spec = false;
+                    }
+                    i += 1;
+                }
+                assert!(is_clean(&bytes) == spec);
+                n += 1;
+            }
+            length += 1;
+        }
+    }
+
+    #[test]
+    fn scans_heads_like_the_definition() {
+        // Every string of up to 9 bytes over `\r`, `\n` and `a`, scanned at
+        // once and resumed after every split.
+        let alphabet = [b'\r', b'\n', b'a'];
+        let mut length = 0usize;
+        while length <= 9 {
+            let mut count = 1usize;
+            let mut k = 0usize;
+            while k < length {
+                count *= 3;
+                k += 1;
+            }
+            let mut n = 0usize;
+            while n < count {
+                let mut bytes: Vec<u8> = Vec::with_capacity(length);
+                let mut digits = n;
+                let mut k = 0usize;
+                while k < length {
+                    bytes.push(alphabet[digits % 3]);
+                    digits /= 3;
+                    k += 1;
+                }
+                let expected = scan_spec(&bytes);
+                assert!(scan_head(&bytes, 0) == expected);
+                let mut split = 0usize;
+                while split <= length {
+                    let resumed = match scan_head(&bytes[..split], 0) {
+                        HeadScan::More => scan_head(&bytes, split),
+                        found => found,
+                    };
+                    assert!(resumed == expected);
+                    split += 1;
+                }
+                n += 1;
+            }
+            length += 1;
+        }
     }
 
     #[test]
