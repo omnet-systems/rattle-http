@@ -11,8 +11,8 @@ Each run writes `bench/results/<date>.json`, the raw runs, and `bench/results/<d
 
 | Name | What runs | Source |
 |---|---|---|
-| rattle-http | `build/server` from this repository, compatibility build | [`src/`](../src) |
-| rattle-http v0 | commit 066f470, before this rewrite. It closes every connection and has no `/plaintext`, so it only runs the connection-per-request case, on `/health` | git history |
+| rattle-http | `build/server` from this repository, built by Rattle at -O3 | [`src/`](../src) |
+| rattle-http v0 | commit 066f470, before this rewrite, built by Rattle. It closes every connection and has no `/plaintext`, so it only runs the connection-per-request case, on `/health` | git history |
 | nginx | `return 200` from its config, so no application code runs. Workers match the server CPUs | [`servers/nginx`](servers/nginx) |
 | hyper | hyper 1.x `http1` server on tokio's multi-threaded runtime | [`servers/rust`](servers/rust) |
 | axum | axum 0.8 on tokio | [`servers/rust`](servers/rust) |
@@ -44,7 +44,7 @@ for d in *.deb; do dpkg -x "$d" root; done
 - **One machine.** The client and server share caches, memory bandwidth and the kernel's loopback path. Absolute numbers say little about other hardware. The ranking is more meaningful.
 - **Noise.** Each report gives the load average at the end of the run. Other work on the machine skews results, so benchmark on an otherwise idle machine.
 - **Not the same work.** rattle-http sends six security headers, `Date` and `X-Request-Id` on every response, a 376-byte response head for `/plaintext` where hyper sends 136. nginx runs no application code at all. Go, Node and Java add `Date`.
-- **rattle-http's build.** The numbers are for the rustc compatibility build, which keeps the dialect's overflow checks and abort-on-panic. The native Rattle build isn't measured yet.
+- **rattle-http's build.** rattle-http and its first version are built by Rattle at -O3 with `--unproved`, so set `RATTLE_ROOT` as for `scripts/build`.
 - **axum and pipelining.** axum runs on hyper but served about 25,000 pipelined requests per second where hyper served over 600,000. We haven't found out why, and report the number as measured, with axum's default `axum::serve`.
 - **Thread per connection.** rattle-http serves up to `workers` connections at once, 256 by default. Beyond that it queues connections and closes kept-alive ones for fairness, so many more connections than workers would cost it more than the event-driven servers.
 

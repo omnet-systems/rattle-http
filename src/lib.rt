@@ -1,7 +1,11 @@
+#![dialect(Rust)]
+
 //! Rattle HTTP: a small, strict HTTP/1.1 backend framework written in the
 //! Rattle Rust dialect.
 //!
 //! ```text
+//! use rattle_http::{App, Config, Request, Response, json};
+//!
 //! let mut app = App::new();
 //! app.get("/hello/:name", |request: &Request| {
 //!     let name = request.param("name").unwrap_or("world");

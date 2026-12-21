@@ -1,14 +1,12 @@
 # Rattle HTTP
 
-A strict, fast HTTP/1.1 backend framework written in the Rust dialect of [Rattle](https://github.com/anthropics/rattle), with no dependencies beyond Rattle's standard library.
+A strict, fast HTTP/1.1 backend framework written in the Rust dialect of [Rattle](https://github.com/anthropics/rattle) and built by the Rattle compiler, with no dependencies beyond Rattle's standard library.
 
 ```rust
 #![dialect(Rust)]
 
-mod http;
-
-use http::json;
-use http::{App, Config, Request, Response};
+use rattle_http::json;
+use rattle_http::{App, Config, Request, Response};
 
 fn main() {
     let mut app = App::new();
@@ -46,7 +44,7 @@ Rattle's goal is software whose correctness rests on a small trusted base. This 
 - A worker pool with a bounded queue, fair keep-alive and graceful shutdown
 - `App::dispatch` to test an app without a network
 
-The [guide](docs/GUIDE.md) covers all of it, and [src/main.rt](src/main.rt) is a complete example service: a notes API with token-protected writes.
+The [guide](docs/GUIDE.md) covers all of it, and [examples/notes/main.rt](examples/notes/main.rt) is a complete example service: a notes API with token-protected writes.
 
 ## Performance
 
@@ -56,13 +54,16 @@ Results will be published after a run on a dedicated, otherwise idle machine. Ru
 
 ## Try it
 
-With Rust and Python 3 installed:
+You need x86-64 Linux, a [bootstrapped Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source), and Python 3 for the socket tests.
 
 ```sh
-scripts/build                 # unit tests, then build/server
+export RATTLE_ROOT=/path/to/rattle/rattle  # the folder with bootstrap.sh
+scripts/build                 # unit tests through Rattle's harness, then build/server at -O3
 python3 tests/test_server.py  # socket tests against build/server
 build/server 8080             # prints a write token for the notes API
 ```
+
+The compiler is `$RATTLE_ROOT/build/rattle`, or `RATTLE_COMPILER` if you set it. The first build compiles Rattle's standard library into `build/std/`, and later builds reuse it.
 
 In another terminal:
 
@@ -77,24 +78,20 @@ curl 'http://127.0.0.1:8080/notes?q=milk'
 
 ## Builds
 
-`scripts/build rustc`, the default, copies `src/` to `build/compat/`, renames `.rt` files to `.rs`, drops the dialect attribute and compiles with a stock rustc. It keeps the dialect's run-time rules: arithmetic overflow is checked, and a panic aborts. It doesn't run Rattle or check proofs.
+Everything that runs in the server is Rattle: the framework is the crate `rattle_http` in [`src/`](src), in Rattle's Rust dialect, and the example service is the crate `notes` in [`examples/notes/`](examples/notes), which depends on it and on Rattle's standard library only. No foreign code is linked.
 
-`scripts/build native` compiles with the Rattle compiler, skipping proofs with `--unproved`. It needs x86-64 Linux and a [bootstrapped Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source):
+`scripts/build` uses Rattle's own steps: it builds the crate with its tests, links Rattle's test harness from `bazel/harness/plain.rt`, runs each test in its own process with `bazel/run_tests.sh`, and then builds the service at `-O3`. These builds pass `--unproved`, so no theorem covers them yet; the next section is about proofs.
 
-```sh
-export RATTLE_ROOT=/path/to/rattle/rattle
-scripts/build native
-python3 tests/test_server.py
-```
+## Proofs
 
-The code only uses library items that exist in Rattle's standard library and that its dialect tests use, but the native build hasn't been run yet: our bootstrap is still in progress. Proving the parser's properties with contracts is the next step.
+The dialect gives every safe function a memory safety proof with no annotations, so a proved build of the service would get a verdict that it has no undefined behavior. That build needs Rattle's checked logic and the standard library's proofs, which Rattle's Bazel rules produce. It hasn't been run yet.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| [`src/http/`](src/http) | The framework: `parse`, `router`, `request`, `response`, `json`, `app`, `server`, `config`, `cors`, `files`, `encoding`, `method` |
-| [`src/main.rt`](src/main.rt) | The example service |
+| [`src/`](src) | The crate `rattle_http`: `parse`, `router`, `request`, `response`, `json`, `app`, `server`, `config`, `cors`, `files`, `encoding`, `method` |
+| [`examples/notes/main.rt`](examples/notes/main.rt) | The example service |
 | [`tests/test_server.py`](tests/test_server.py) | Socket tests, Python standard library only |
 | [`bench/`](bench) | The load generator, comparison servers and results |
 | [`docs/GUIDE.md`](docs/GUIDE.md) | How to use the framework |

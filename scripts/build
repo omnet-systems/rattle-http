@@ -1,30 +1,96 @@
 #!/usr/bin/env bash
-# Builds build/server and runs the unit tests.
+# Builds and tests rattle-http with the Rattle compiler.
 #
-#   scripts/build rustc    # compatibility build with a stock rustc (default)
-#   scripts/build native   # the real Rattle compiler; needs RATTLE_ROOT
+#   scripts/build            unit tests through Rattle's harness, then build/server at -O3
+#   scripts/build --no-tests just build/server
 #
-# The compatibility build copies src/ to build/compat/, renames each .rt to
-# .rs and drops the dialect attribute. It keeps the dialect's run-time rules:
-# arithmetic overflow is checked and a panic aborts the process. It doesn't
-# run Rattle or check any proofs.
-set -eu
+# RATTLE_ROOT is the rattle/ folder of a Rattle checkout, the one with bootstrap.sh. The compiler is
+# RATTLE_COMPILER, or else $RATTLE_ROOT/build/rattle. These builds skip proofs (`--unproved`); see
+# README.md for proved builds.
+#
+# The standard library's interfaces, bodies and objects are cached in build/std/, keyed by the
+# compiler's hash, since every crate is compiled against them.
+set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p build
-case "${1:-rustc}" in
-  native) scripts/native-build src/main.rt build/server ;;
-  rustc)
-    rm -rf build/compat
-    mkdir -p build/compat
-    (cd src && find . -name '*.rt' -print) | while read -r file; do
-      target="build/compat/${file%.rt}.rs"
-      mkdir -p "$(dirname "$target")"
-      grep -v '^#!\[dialect(Rust)\]$' "src/$file" > "$target"
-    done
-    flags=(--edition 2024 -C overflow-checks=on -A dead_code -A unused_imports)
-    rustc "${flags[@]}" -C opt-level=1 --test build/compat/main.rs -o build/unit
-    build/unit -q
-    rustc "${flags[@]}" -C opt-level=3 -C panic=abort -C codegen-units=1 \
-      build/compat/main.rs -o build/server ;;
-  *) echo 'usage: scripts/build [rustc|native]' >&2; exit 2 ;;
-esac
+here=$PWD
+
+root=${RATTLE_ROOT:?set RATTLE_ROOT to the rattle/ folder of a Rattle checkout}
+root=$(realpath "$root")
+compiler=$(realpath "${RATTLE_COMPILER:-$root/build/rattle}")
+[ -x "$compiler" ] || { echo "no Rattle compiler at $compiler; set RATTLE_COMPILER" >&2; exit 1; }
+tests=1
+[ "${1:-}" = --no-tests ] && tests=0
+
+libraries=core,os,access,heap,global,alloc,std
+# Each library crate, its root and its dependencies, in order.
+crates=(
+  core=library/core/src/lib.rt
+  os=library/os/src/lib.rt,core
+  access=library/access/src/lib.rt,core,os
+  global=library/global/src/lib.rt,core
+  alloc=library/alloc/src/lib.rt,core,global
+  heap=library/heap/src/lib.rt,core,access,os
+  std=library/std/src/lib.rt,core,access,alloc,global,heap,os
+)
+
+rattle() { (cd "$root" && nice -n "${RATTLE_NICE:-10}" "$compiler" "$@"); }
+
+# The standard library, once per compiler.
+std=$here/build/std
+key=$(sha256sum "$compiler" | cut -c1-16)
+if [ "$(cat "$std/key" 2>/dev/null)" != "$key" ]; then
+  echo "building Rattle's standard library into build/std" >&2
+  rm -rf "$std" && mkdir -p "$std"
+  below=() exports=()
+  for spec in "${crates[@]}"; do
+    name=${spec%%=*} rest=${spec#*=} source=${rest%%,*}
+    rattle interface --crate-name "$name" --library-crates "$libraries" "${below[@]}" \
+      --output "$std/$name.rti" --codegen-output "$std/$name.rtc" "$source"
+    rattle bodies --crate-name "$name" --library-crates "$libraries" "${below[@]}" \
+      --output "$std/$name.rtb" --export-output "$std/$name.rtg" "$source"
+    rattle object "$std/$name.rtb" "${exports[@]}" --crate-name "$name" \
+      --library-crates "$libraries" --output "$std/$name.rts"
+    below+=(--interface "$std/$name.rti" --codegen-interface "$std/$name.rtc")
+    exports+=("$std/$name.rtg")
+  done
+  echo "$key" > "$std/key"
+fi
+
+below=() exports=() objects=() built=()
+for spec in "${crates[@]}"; do
+  name=${spec%%=*} rest=${spec#*=} deps=${rest#*,}
+  [ "$deps" = "$rest" ] && deps=""
+  below+=(--interface "$std/$name.rti" --codegen-interface "$std/$name.rtc")
+  exports+=("$std/$name.rtg")
+  objects+=("$std/$name.rts")
+  built+=("$name=$std/$name.rti${deps:+,$deps}")
+done
+
+if [ $tests = 1 ]; then
+  # The crate with its tests, then Rattle's harness, which calls each by its id.
+  out=$here/build/tests
+  rm -rf "$out" && mkdir -p "$out"
+  rattle interface --tests --crate-name rattle_http --library-crates "$libraries" "${below[@]}" \
+    --output "$out/rattle_http.rti" --codegen-output "$out/rattle_http.rtc" "$here/src/lib.rt"
+  rattle bodies --tests --crate-name rattle_http --library-crates "$libraries" "${below[@]}" \
+    --output "$out/rattle_http.rtb" --export-output "$out/rattle_http.rtg" "$here/src/lib.rt"
+  rattle object "$out/rattle_http.rtb" "${exports[@]}" --crate-name rattle_http \
+    --library-crates "$libraries" --output "$out/rattle_http.rts"
+  rattle test-list --crate-name rattle_http --library-crates "$libraries" "${below[@]}" \
+    --output "$out/tests.list" "$here/src/lib.rt"
+  with=("${below[@]}" --interface "$out/rattle_http.rti" --codegen-interface "$out/rattle_http.rtc")
+  rattle bodies --crate-name harness --library-crates "$libraries" "${with[@]}" \
+    --output "$out/harness.rtb" --export-output "$out/harness.rtg" bazel/harness/plain.rt
+  rattle object "$out/harness.rtb" "${exports[@]}" "$out/rattle_http.rtg" --crate-name harness \
+    --library-crates "$libraries" --output "$out/harness.rts"
+  rattle link "${objects[@]}" "$out/rattle_http.rts" "$out/harness.rts" --unproved \
+    --crate-name harness --library-crates "$libraries" --output "$out/harness" 2>/dev/null
+  bash "$root/bazel/run_tests.sh" "$out/harness" "$out/harness" "$out/tests.list" 120
+fi
+
+# The example service, optimized.
+rattle build --unproved -O3 --crate-name notes --library-crates "$libraries" \
+  --output "$here/build/server" "${built[@]}" \
+  "rattle_http=$here/src/lib.rt,core,std" "notes=$here/examples/notes/main.rt,core,std,rattle_http" \
+  2>&1 | grep -v '^note: this build checks no proof' || true
+[ -x build/server ] && echo "built build/server" >&2

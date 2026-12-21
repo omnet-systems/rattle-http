@@ -23,7 +23,7 @@ Within that scope, it treats every byte a client sends as hostile.
 ## What it doesn't do
 
 - **No TLS.** Traffic on loopback is plain text.
-- **No proofs yet.** The code is in Rattle's Rust dialect, which gets memory safety proofs from the compiler. But the native build hasn't been run here yet (see the README), and nothing has functional contracts. The tests are the only evidence that the parser follows RFC 9112.
+- **No proofs yet.** The code is built by Rattle and in its Rust dialect, which gets memory safety proofs from the compiler, but the builds so far pass `--unproved` (see the README), and nothing has functional contracts yet. The tests, 35 unit tests through Rattle's harness and 16 socket tests, are the only evidence that the parser follows RFC 9112.
 - **Constant time is not proved.** Rattle can't state timing properties yet.
 - **A panicking handler stops the server,** since a panic aborts in the dialect.
 - **Thread per connection.** At most `workers` connections are served at once. More are queued, then refused. A client that holds a connection open costs a worker until its timeout.

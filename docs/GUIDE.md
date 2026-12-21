@@ -1,6 +1,6 @@
 # Guide
 
-This guide covers everything the framework in [`src/http/`](../src/http) offers, by example. [`src/main.rt`](../src/main.rt) is a complete service that uses most of it.
+This guide covers everything the `rattle_http` crate in [`src/`](../src) offers, by example. [`examples/notes/main.rt`](../examples/notes/main.rt) is a complete service that uses most of it.
 
 ## Contents
 
@@ -21,15 +21,13 @@ This guide covers everything the framework in [`src/http/`](../src/http) offers,
 
 ## A first app
 
-Copy `src/http.rt` and `src/http/` next to your entry point, declare the module, and build with `scripts/build`.
+Your service is a crate that depends on `rattle_http` and `std`. Build it as `scripts/build` builds the example, with your crate in place of `notes=examples/notes/main.rt,core,std,rattle_http`.
 
 ```rust
 #![dialect(Rust)]
 
-mod http;
-
-use http::json;
-use http::{App, Config, Request, Response};
+use rattle_http::json;
+use rattle_http::{App, Config, Request, Response};
 
 fn main() {
     let mut app = App::new();
@@ -138,10 +136,10 @@ A status outside 200 to 599 is sent as 500, and 204 and 304 never carry a body.
 
 ## JSON
 
-[`json.rt`](../src/http/json.rt) parses and writes RFC 8259 JSON. Objects keep their members in order.
+[`json.rt`](../src/json.rt) parses and writes RFC 8259 JSON. Objects keep their members in order.
 
 ```rust
-use http::json::{self, Value};
+use rattle_http::json::{self, Value};
 
 let mut note = json::object().with("id", 7).with("tags", json::array());
 note.insert("text", "buy milk");                 // replaces or appends
@@ -197,7 +195,7 @@ app.after(|request: &Request, response: &mut Response| {
 ## Cookies
 
 ```rust
-use http::{Cookie, SameSite};
+use rattle_http::{Cookie, SameSite};
 
 let session = Cookie::new("session", &id).max_age(3600);
 Response::no_content().with_cookie(&session)
@@ -211,7 +209,7 @@ Cookies start `HttpOnly`, `SameSite=Strict` and `Path=/`. Use `.secure()`, `.sam
 Off by default, so browsers on other origins can't read responses. To allow a front end on another port:
 
 ```rust
-use http::Cors;
+use rattle_http::Cors;
 
 app.cors(
     Cors::new()
@@ -281,6 +279,6 @@ The parser takes any `parse::Wire`, so its tests feed requests split at every by
 
 ## Rules for handlers
 
-- **Don't panic.** In the Rattle dialect, overflow, a bad index or an `unwrap` on `None` panics, and a panic aborts the whole process. The compatibility build does the same. Return an error response instead.
+- **Don't panic.** In the Rattle dialect, overflow, a bad index or an `unwrap` on `None` panics, and a panic aborts the whole process. Return an error response instead.
 - **Treat everything in a request as hostile,** including headers, the path and the body. Escape text for HTML with `escape_html`, and build JSON with `json::Value`, never by hand.
 - **Don't block for long.** Each request holds a worker until it returns.

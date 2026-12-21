@@ -17,7 +17,7 @@ from pathlib import Path
 from select import select
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER = ROOT / "build/server"
+SERVER = Path(os.environ.get("RATTLE_HTTP_SERVER", ROOT / "build/server"))
 TOKEN = "test-token-0123456789"
 
 

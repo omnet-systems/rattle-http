@@ -337,7 +337,7 @@ fn close_after(mut stream: TcpStream, bytes: &[u8], error: ParseError) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::request::Request;
+    use crate::request::Request;
     use super::*;
 
     fn exchange(address: SocketAddr, raw: &[u8]) -> String {
