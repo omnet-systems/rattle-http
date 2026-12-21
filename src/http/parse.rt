@@ -132,38 +132,56 @@ pub struct Head {
 /// Bytes read from a connection but not yet used, which may hold the start
 /// of the next pipelined request.
 pub struct Buffer {
+    /// Storage. Only `bytes[start..end]` holds data; the rest is room that
+    /// was zeroed once, when the buffer grew, and is read into directly.
     bytes: Vec<u8>,
     start: usize,
+    end: usize,
 }
+
+/// Most bytes read at once, and the room an idle buffer keeps.
+const READ_SIZE: usize = 16 * 1024;
 
 impl Buffer {
     pub fn new() -> Buffer {
         Buffer {
-            bytes: Vec::with_capacity(4096),
+            bytes: Vec::new(),
             start: 0,
+            end: 0,
         }
     }
 
     fn pending(&self) -> &[u8] {
-        &self.bytes[self.start..]
+        &self.bytes[self.start..self.end]
     }
 
     pub fn is_empty(&self) -> bool {
-        self.start >= self.bytes.len()
+        self.start >= self.end
     }
 
     fn consume(&mut self, count: usize) {
+        let count = if count > self.end - self.start {
+            self.end - self.start
+        } else {
+            count
+        };
         self.start += count;
-        if self.start >= self.bytes.len() {
-            self.bytes.clear();
+        if self.start >= self.end {
             self.start = 0;
+            self.end = 0;
+            // A large body grew the buffer; don't keep that while idle.
+            if self.bytes.len() > 4 * READ_SIZE {
+                self.bytes = Vec::new();
+            }
         }
     }
 
-    /// Drops consumed bytes so the buffer doesn't grow with each request.
+    /// Moves unread bytes to the front, so the buffer doesn't grow with each
+    /// request.
     fn compact(&mut self) {
         if self.start > 0 {
-            self.bytes.drain(..self.start);
+            self.bytes.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
             self.start = 0;
         }
     }
@@ -180,14 +198,20 @@ impl Buffer {
     /// Reads more bytes, at most `most`, waiting at most `timeout`.
     fn fill_within<W: Wire>(&mut self, wire: &mut W, most: usize, timeout: Duration) -> Result<usize, ParseError> {
         self.compact();
-        let mut chunk = [0u8; 16 * 1024];
-        let want = if most < chunk.len() { most } else { chunk.len() };
+        let want = if most < READ_SIZE { most } else { READ_SIZE };
         if want == 0 {
             return Ok(0);
         }
-        match wire.read_some(&mut chunk[..want], timeout) {
+        let needed = self.end + want;
+        if self.bytes.len() < needed {
+            let grown = if needed < READ_SIZE { READ_SIZE } else { needed };
+            self.bytes.resize(grown, 0);
+        }
+        let end = self.end;
+        match wire.read_some(&mut self.bytes[end..end + want], timeout) {
             Ok(count) => {
-                self.bytes.extend_from_slice(&chunk[..count]);
+                let count = if count > want { want } else { count };
+                self.end += count;
                 Ok(count)
             }
             Err(error) => {
