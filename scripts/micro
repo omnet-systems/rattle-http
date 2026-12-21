@@ -11,7 +11,7 @@ rounds=${1:-1000000}
 shift || true
 [ "${1:-}" = -- ] && shift
 std=$here/build/std
-(cd "$root" && nice -n "${RATTLE_NICE:-10}" "$compiler" build --unproved -O3 --whole-program "$@" --crate-name micro \
+(cd "$root" && nice -n "${RATTLE_NICE:-10}" "$compiler" build --unproved -O3 --whole-program --profile "$here/bench/pgo/profile.txt" "$@" --crate-name micro \
   --library-crates core,os,access,heap,global,alloc,std --output "$here/build/micro" \
   core=$std/core.rti os=$std/os.rti,core access=$std/access.rti,core,os global=$std/global.rti,core \
   alloc=$std/alloc.rti,core,global heap=$std/heap.rti,core,access,os \

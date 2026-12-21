@@ -320,6 +320,6 @@ done
 
 say "verdict"
 rattle verdict --crate-name notes --output "$work/notes.verdict" --threads "$threads" "${linux_logic[@]}" \
-  -O3 --whole-program "${bodies[@]}" "${theorems[@]}"
+  -O3 --whole-program --profile "$here/bench/pgo/profile.txt" "${bodies[@]}" "${theorems[@]}"
 cp "$work/notes.verdict" "$here/build/proved-server"
 say "proved and built build/proved-server"

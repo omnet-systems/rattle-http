@@ -1,0 +1,111 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// From Rattle's tools/profile/counting.patch (compiler/base/src/counts.rt), unchanged but for
+// this note. Only the training program in bench/pgo links it.
+
+//! How often each block ran. The link lays the counters out after `FIRST`, and writes `TABLE`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+const MOST_BLOCKS: usize = 4_000_000;
+
+/// The calls that get a line make up this share of all, in percent, or are this many.
+const HOT_PERCENT: u64 = 70;
+const MOST_CALLS: usize = 1500;
+
+/// The functions whose lines have a name and marks make up this share of all runs, in percent.
+const MARKED: u64 = 98;
+
+const ZERO: AtomicU64 = AtomicU64::new(0);
+const END: AtomicU8 = AtomicU8::new(0);
+static FIRST: [AtomicU64; 2 * MOST_BLOCKS + 2] = [ZERO; 2 * MOST_BLOCKS + 2];
+
+/// Lines `f ID SHAPE BLOCKS NAME` with `MARKS`, in the counters' order, and `c CALLER CALLEE COUNTER`.
+static TABLE: [AtomicU8; 32_000_000] = [END; 32_000_000];
+
+/// Those of this process, and those in the file.
+pub fn with_earlier(path: &str, has_own: bool) -> Vec<u64> {
+    let mut counts = vec![0u64; MOST_BLOCKS];
+    if has_own {
+        for block in 0..MOST_BLOCKS {
+            counts[block] = FIRST[2 * block + 2].load(Ordering::Relaxed);
+        }
+    }
+    let earlier = std::fs::read(path).unwrap_or(Vec::new());
+    for block in 0..earlier.len() / 8 {
+        for byte in 0..8 {
+            counts[block] += (earlier[8 * block + byte] as u64) << (8 * byte);
+        }
+    }
+    counts
+}
+
+pub fn keep(path: &str, counts: &[u64]) {
+    let len = counts.iter().rposition(|it| *it > 0).map_or(0, |last| last + 1);
+    let mut bytes = Vec::with_capacity(8 * len);
+    for count in &counts[..len] {
+        bytes.extend_from_slice(&count.to_le_bytes());
+    }
+    let _ = std::fs::write(path, bytes);
+}
+
+fn table() -> String {
+    let mut bytes = Vec::new();
+    while TABLE[bytes.len()].load(Ordering::Relaxed) != 0 {
+        bytes.push(TABLE[bytes.len()].load(Ordering::Relaxed));
+    }
+    String::from_utf8(bytes).unwrap_or(String::new())
+}
+
+/// The functions that ran, hottest first, each with how many blocks it ran.
+pub fn functions(counts: &[u64]) -> Vec<(u64, String)> {
+    let (table, mut first, mut lines) = (table(), 0usize, Vec::new());
+    for line in table.lines().filter(|it| it.starts_with("f ")) {
+        let words: Vec<&str> = line.split(" ").collect();
+        let own = &counts[first..first + words[3].parse::<usize>().unwrap_or(0)];
+        first += own.len();
+        if own[0] == 0 || words[4].starts_with("base::counts::") {
+            continue;
+        }
+        let mut digits = String::new();
+        for count in &own[..own.iter().rposition(|it| *it > 0).unwrap_or(0) + 1] {
+            let bits = (64 - count.leading_zeros()).min(35) as usize;
+            digits.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[bits] as char);
+        }
+        let marks = &words[5][..2 * digits.len()];
+        let line = format!("f {} {} {digits}\t {} {marks}", words[1], words[2], words[4]);
+        lines.push((own.iter().sum::<u64>(), line));
+    }
+    let (all, mut sum, mut kept) = (lines.iter().map(|it| it.0).sum::<u64>() / 100, 0u64, Vec::new());
+    for (runs, line) in hottest_first(lines) {
+        let (counts, marks) = line.split_once("\t").unwrap_or(("", ""));
+        kept.push((runs, format!("{counts}{}", if sum < all * MARKED { marks } else { "" })));
+        sum += runs;
+    }
+    kept
+}
+
+/// The calls that ran most often.
+pub fn calls(counts: &[u64]) -> Vec<(u64, String)> {
+    let (table, mut sums, mut all) = (table(), HashMap::new(), 0u64);
+    for line in table.lines().filter(|it| it.starts_with("c ")) {
+        let (pair, counter) = line.rsplit_once(" ").unwrap_or(("", ""));
+        let count = counts[counter.parse::<usize>().unwrap_or(0)];
+        *sums.entry(String::from(pair)).or_insert(0u64) += count;
+        all += count;
+    }
+    let mut lines = hottest_first(sums.into_iter().map(|(pair, sum)| (sum, pair)).collect());
+    let (mut taken, mut sum) = (0usize, 0u64);
+    while taken < lines.len().min(MOST_CALLS) && sum * 100 < all * HOT_PERCENT {
+        sum += lines[taken].0;
+        taken += 1;
+    }
+    lines.truncate(taken);
+    lines
+}
+
+fn hottest_first(mut lines: Vec<(u64, String)>) -> Vec<(u64, String)> {
+    lines.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    lines
+}

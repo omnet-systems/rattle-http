@@ -80,7 +80,7 @@ curl 'http://127.0.0.1:8080/notes?q=milk'
 
 Everything that runs in the server is Rattle: the framework is the crate `rattle_http` in [`src/`](src), in Rattle's Rust dialect, and the example service is the crate `notes` in [`examples/notes/`](examples/notes), which depends on it and on Rattle's standard library only. No foreign code is linked.
 
-`scripts/build` uses Rattle's own steps: it builds the crate with its tests, links Rattle's test harness from `bazel/harness/plain.rt`, runs each test in its own process with `bazel/run_tests.sh`, and then builds the service at `-O3 --whole-program` into `build/server`. It passes `--unproved`, which is fast for iterating. `scripts/prove` makes the proved build, `build/proved-server`, from the same source.
+`scripts/build` uses Rattle's own steps: it builds the crate with its tests, links Rattle's test harness from `bazel/harness/plain.rt`, runs each test in its own process with `bazel/run_tests.sh`, and then builds the service at `-O3 --whole-program` into `build/server`, guided by the profile in [`bench/pgo/profile.txt`](bench/pgo/profile.txt). It passes `--unproved`, which is fast for iterating. `scripts/prove` makes the proved build, `build/proved-server`, from the same source.
 
 ## Proofs
 
@@ -106,6 +106,7 @@ What isn't proved: that the parser follows RFC 9112, that the router picks the r
 |---|---|
 | [`src/`](src) | The crate `rattle_http`: `parse`, `router`, `request`, `response`, `json`, `app`, `server`, `config`, `cors`, `files`, `encoding`, `method` |
 | [`examples/notes/main.rt`](examples/notes/main.rt) | The example service |
+| [`bench/pgo/`](bench/pgo) | The training program and the profile that guides `-O3` |
 | [`proofs/`](proofs) | Loop invariants and the default tactic for the proved build |
 | [`tests/test_server.py`](tests/test_server.py) | Socket tests, Python standard library only |
 | [`bench/`](bench) | The load generator, comparison servers and results |

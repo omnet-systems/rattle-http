@@ -60,3 +60,15 @@ build/bench/loadgen 127.0.0.1:8080 /json --connections 64 --duration 10
 ## Microbenchmark
 
 `scripts/micro [ROUNDS]` builds [`micro/main.rt`](micro/main.rt) with Rattle and times the server's own work per request on one CPU, without the network: parsing a request from memory, dispatching it and encoding the response, for a small request and a browser-like one with seven headers. It disturbs the machine far less than the full run, so it suits checking a change, but it leaves out the system calls, which cost more than all three. Each phase includes one clock read, about 45 ns.
+
+## Profile-guided optimization
+
+`scripts/build`, `scripts/prove` and `scripts/micro` pass `--profile bench/pgo/profile.txt`, which tells Rattle's `-O3` which calls to inline and which blocks are hot. In the microbenchmark it makes the server's work per request about 12% faster.
+
+Rattle's compiler has no counting mode, so remaking the profile takes a counting compiler, built as Rattle's `tools/profile/README.md` describes: apply `tools/profile/counting.patch` to a copy of Rattle's tree and run `tools/profile/build.sh` there, in a sandbox. Then
+
+```sh
+RATTLE_ROOT=... COUNTING=/copy/build/counting/rattle RUN_UNDER=SANDBOX scripts/pgo
+```
+
+builds [`pgo/train.rt`](pgo/train.rt) with it, runs typical requests in process and a few seconds of pipelined keep-alive traffic on loopback, and writes the profile in two rounds, as Rattle does for its own: the hottest calls first, then the counts of each function's blocks, taken with those calls inlined. [`pgo/base`](pgo/base) is the patch's counting module, which the counting compiler's link needs in the program; only the training program links it. Remake the profile when the hot path changes much; a stale one costs a little speed and nothing else.

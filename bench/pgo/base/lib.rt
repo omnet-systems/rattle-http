@@ -1,0 +1,6 @@
+#![dialect(Rust)]
+
+//! What a program built by Rattle's counting compiler needs to be profiled: its linker lays out a
+//! counter for each block after `counts::FIRST`, and describes them in `counts::TABLE`.
+
+pub mod counts;

@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+//! The workload that profile-guided optimization learns from. Built by Rattle's counting compiler,
+//! it runs the framework's usual paths, then writes the lines of a profile from the counts.
+//!
+//! Usage: train calls|functions OUTPUT [SECONDS]
+
+use rattle_http::json;
+use rattle_http::parse::{Buffer, Wire, read_request};
+use rattle_http::response::Frame;
+use rattle_http::{App, Config, Request, Response};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+/// Replays requests from memory, in a loop.
+struct Replay {
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl Wire for Replay {
+    fn read_some(&mut self, buffer: &mut [u8], _timeout: Duration) -> std::io::Result<usize> {
+        if self.at >= self.data.len() {
+            self.at = 0;
+        }
+        let rest = self.data.len() - self.at;
+        let count = if rest < buffer.len() { rest } else { buffer.len() };
+        buffer[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+
+    fn write_all_bytes(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn app() -> App {
+    let mut app = App::new();
+    app.get("/plaintext", |_request: &Request| Response::text(200, "Hello, World!"));
+    app.get("/json", |_request: &Request| {
+        Response::json(200, &json::object().with("message", "Hello, World!"))
+    });
+    app.get("/notes/:id", |request: &Request| {
+        let id = request.param("id").unwrap_or("");
+        Response::json(200, &json::object().with("id", id).with("text", "a note <b>"))
+    });
+    app.get("/search", |request: &Request| {
+        let pairs = request.query_pairs();
+        Response::json(200, &json::object().with("count", pairs.len() as i64))
+    });
+    app.post("/notes", |request: &Request| match request.json() {
+        Ok(value) => Response::json(201, &json::object().with("saved", value)),
+        Err(_) => Response::error(400, "bad JSON"),
+    });
+    app
+}
+
+/// Requests in the proportions a small service sees: mostly reads, some writes, a few errors.
+const REQUESTS: [&[u8]; 7] = [
+    b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\nUser-Agent: train\r\nAccept: */*\r\n\r\n",
+    b"GET /json HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: gzip, deflate, br\r\nCookie: session=0123456789abcdef; theme=dark\r\nConnection: keep-alive\r\n\r\n",
+    b"GET /notes/42 HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n",
+    b"GET /search?q=rattle+http&page=2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    b"POST /notes HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 38\r\n\r\n{\"text\":\"buy milk\",\"tags\":[\"a\",\"b\"]}\r\n",
+    b"POST /notes HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"a\":1\r\n1\r\n}\r\n0\r\n\r\n",
+    b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n",
+];
+
+/// The request path in one thread, without sockets.
+fn in_process(app: &App, rounds: usize) {
+    let config = Config::default();
+    let mut data: Vec<u8> = Vec::new();
+    for request in REQUESTS.iter() {
+        data.extend_from_slice(request);
+    }
+    let mut wire = Replay { data, at: 0 };
+    let mut buffer = Buffer::new();
+    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    let mut round = 0usize;
+    while round < rounds {
+        if let Ok(mut request) = read_request(&mut wire, &mut buffer, &config, Duration::from_secs(1)) {
+            let response = app.dispatch(&mut request);
+            out.clear();
+            let frame = Frame {
+                include_body: true,
+                keep_alive: request.wants_keep_alive(),
+                announce_keep_alive: false,
+                date: "Mon, 21 Dec 2026 16:00:00 GMT",
+                request_id: round as u64 + 1,
+            };
+            response.encode_into(&mut out, &frame);
+        }
+        round += 1;
+    }
+}
+
+/// The server on loopback, with keep-alive and pipelined clients, for `seconds`.
+fn over_sockets(seconds: u64) {
+    let config = Config::default().port(0).workers(4).access_log(false);
+    let running = match app().bind(config) {
+        Ok(running) => running,
+        Err(error) => {
+            eprintln!("train: can't bind: {}", error);
+            return;
+        }
+    };
+    let address = running.local_addr();
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut clients = Vec::new();
+    let mut client = 0usize;
+    while client < 4 {
+        clients.push(std::thread::spawn(move || {
+            let mut reply = vec![0u8; 64 * 1024];
+            while Instant::now() < deadline {
+                let mut stream = match TcpStream::connect(address) {
+                    Ok(stream) => stream,
+                    Err(_) => continue,
+                };
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                // A batch of pipelined requests on one kept-alive connection.
+                let mut batch: Vec<u8> = Vec::new();
+                let mut k = 0usize;
+                while k < 16 {
+                    batch.extend_from_slice(REQUESTS[(client + k) % 4]);
+                    k += 1;
+                }
+                let mut sent = 0usize;
+                while sent < 50 && Instant::now() < deadline {
+                    if stream.write_all(&batch).is_err() {
+                        break;
+                    }
+                    let mut seen = 0usize;
+                    while seen < 16 {
+                        match stream.read(&mut reply) {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => seen += count_replies(&reply[..count]),
+                        }
+                    }
+                    sent += 1;
+                }
+            }
+        }));
+        client += 1;
+    }
+    for handle in clients {
+        let _ = handle.join();
+    }
+    running.shutdown();
+}
+
+/// Status lines in a chunk of replies, close enough to pace a client.
+fn count_replies(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 9 <= bytes.len() {
+        if &bytes[i..i + 9] == b"HTTP/1.1 " {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 || (args[1] != "calls" && args[1] != "functions") {
+        eprintln!("usage: train calls|functions OUTPUT [SECONDS]");
+        std::process::exit(2);
+    }
+    let seconds = if args.len() > 3 { args[3].parse::<u64>().unwrap_or(3) } else { 3 };
+    let app = app();
+    in_process(&app, 300_000);
+    over_sockets(seconds);
+
+    let counts = base::counts::with_earlier("", true);
+    let lines = if args[1] == "calls" {
+        base::counts::calls(&counts)
+    } else {
+        base::counts::functions(&counts)
+    };
+    let mut text = String::new();
+    for (_, line) in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    if std::fs::write(&args[2], text).is_err() {
+        eprintln!("train: can't write {}", args[2]);
+        std::process::exit(1);
+    }
+}

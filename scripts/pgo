@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Remakes bench/pgo/profile.txt, the profile that guides -O3 in scripts/build and scripts/prove.
+#
+#   RATTLE_ROOT=/path/to/rattle COUNTING=/path/to/counting/rattle RUN_UNDER=SANDBOX scripts/pgo
+#
+# Rattle's compiler has no counting mode. COUNTING is a compiler built from a copy of Rattle's tree
+# with tools/profile/counting.patch, by tools/profile/build.sh, as Rattle's tools/profile/README.md
+# describes. That compiler marks each block at O3, and its link turns the marks into counters, in a
+# program that has the module `base::counts`: here bench/pgo/base, which only the training program links.
+#
+# As for the compiler's own profile, there are two rounds. The first trains with no profile and keeps
+# the hottest calls; the second trains with those as the profile, since inlining them changes the
+# blocks, and keeps the functions' counts. The profile is the first lines and then the second.
+# The training runs under $RUN_UNDER, a sandbox that may write only to $SANDBOX_WRITABLE, which this
+# sets to the work folder. It serves on loopback for a few seconds.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+root=$(realpath "${RATTLE_ROOT:?set RATTLE_ROOT as for scripts/build}")
+counting=$(realpath "${COUNTING:?set COUNTING to a compiler built with tools/profile/counting.patch}")
+: "${RUN_UNDER:?name a sandbox for the unproved training program}"
+work=$here/build/pgo
+seconds=${PGO_SECONDS:-3}
+mkdir -p "$work"
+export SANDBOX_WRITABLE=$work
+
+"$here/scripts/build" --no-tests > /dev/null
+std=$here/build/std
+
+# train ROUND PROFILE...: builds the training program with the counting compiler and runs it.
+train() {
+  local round=$1
+  shift
+  (cd "$root" && nice -n "${RATTLE_NICE:-10}" "$counting" build --unproved -O3 --whole-program "$@" \
+    --crate-name train --library-crates core,os,access,heap,global,alloc,std --output "$work/train" \
+    core=$std/core.rti os=$std/os.rti,core access=$std/access.rti,core,os global=$std/global.rti,core \
+    alloc=$std/alloc.rti,core,global heap=$std/heap.rti,core,access,os \
+    std=$std/std.rti,core,access,alloc,global,heap,os base=$here/bench/pgo/base/lib.rt,core,std \
+    "rattle_http=$here/src/lib.rt,core,std" "train=$here/bench/pgo/train.rt,core,std,rattle_http,base" \
+    2>&1 | grep -v -e '^note: this build checks no proof' -e 'stays a call in' || true)
+  $RUN_UNDER "$work/train" "$round" "$work/$round.txt" "$seconds"
+  echo "pgo: $round: $(wc -l < "$work/$round.txt") lines" >&2
+}
+
+train calls
+train functions --profile "$work/calls.txt"
+cat "$work/calls.txt" "$work/functions.txt" > "$here/bench/pgo/profile.txt"
+echo "pgo: wrote bench/pgo/profile.txt" >&2
