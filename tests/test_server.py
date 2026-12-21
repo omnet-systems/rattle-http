@@ -147,6 +147,19 @@ def keep_alive_and_pipelining(c):
 
 
 @test
+def partial_next_request_doesnt_hold_reply(c):
+    # A reply held back for batching must still go out when the server has
+    # to wait for the rest of the next request.
+    with c.connect() as s, s.makefile("rb") as stream:
+        s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nGET /hea")
+        started = time.monotonic()
+        assert read_reply(stream).status == 200
+        assert time.monotonic() - started < 1
+        s.sendall(b"lth HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert read_reply(stream).status == 200
+
+
+@test
 def http_10(c):
     reply, closed = c.closed_after(b"GET /health HTTP/1.0\r\n\r\n")
     assert reply.status == 200 and closed and reply.header("connection") == "close"

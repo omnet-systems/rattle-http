@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Benchmarks rattle-http against other HTTP servers on this machine.
+
+    scripts/bench [--rounds N] [--duration S] [--only NAME,...] [--quick]
+
+Every server answers GET /plaintext with `Hello, World!` and GET /json with
+`{"message":"Hello, World!"}`, as in the TechEmpower benchmarks. The load
+generator is bench/loadgen.rs. Servers and the load generator run on separate
+CPUs (BENCH_SERVER_CPUS, default 0-5, and BENCH_CLIENT_CPUS, default 6-11),
+and each round visits the servers in a new order to spread out noise. The
+report gives the median of the rounds.
+
+Optional servers are skipped when their tools are missing:
+  NGINX    path to an nginx binary
+  GOROOT   a Go installation (bin/go)
+  node, java/javac, cargo on PATH; cargo builds hyper and axum offline when
+  the crates are cached, and online otherwise.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import platform
+import random
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build/bench"
+SERVER_CPUS = os.environ.get("BENCH_SERVER_CPUS", "0-5")
+CLIENT_CPUS = os.environ.get("BENCH_CLIENT_CPUS", "6-11")
+SCRATCH_PACKAGES = Path("/tmp/rattle-bench-pkgs/root")
+
+SCENARIOS = [
+    # name, path, connections, pipeline, close
+    ("plaintext c1", "/plaintext", 1, 1, False),
+    ("plaintext c16", "/plaintext", 16, 1, False),
+    ("plaintext c64", "/plaintext", 64, 1, False),
+    ("plaintext c256", "/plaintext", 256, 1, False),
+    ("json c64", "/json", 64, 1, False),
+    ("plaintext c64 pipelined x16", "/plaintext", 64, 16, False),
+    ("plaintext c16 new connection each", "/plaintext", 16, 1, True),
+]
+
+
+def log(*parts):
+    print(*parts, file=sys.stderr, flush=True)
+
+
+def run(command, **kwargs):
+    log("+", " ".join(str(c) for c in command))
+    subprocess.run(command, check=True, **kwargs)
+
+
+def cpu_count(spec):
+    count = 0
+    for piece in spec.split(","):
+        if "-" in piece:
+            low, high = piece.split("-")
+            count += int(high) - int(low) + 1
+        else:
+            count += 1
+    return count
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def build_all(only):
+    """Builds what it can, and returns {name: (start(port, scratch) -> argv, note)}."""
+    BUILD.mkdir(parents=True, exist_ok=True)
+    servers = {}
+    run(["rustc", "--edition", "2021", "-C", "opt-level=3", str(ROOT / "bench/loadgen.rs"),
+         "-o", str(BUILD / "loadgen")])
+
+    run([str(ROOT / "scripts/build"), "rustc"], stdout=subprocess.DEVNULL)
+    servers["rattle-http"] = (
+        lambda port, scratch: [str(ROOT / "build/server"), str(port), "--quiet"],
+        "this repository, compatibility build (rustc -O3, overflow checks on, panic=abort)",
+    )
+
+    # The first version, before this rewrite: one request per connection.
+    v0 = BUILD / "v0"
+    if not (v0 / "build/server").exists():
+        shutil.rmtree(v0, ignore_errors=True)
+        v0.mkdir(parents=True)
+        archive = subprocess.run(["git", "-C", str(ROOT), "archive", "066f470"], check=True,
+                                 capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(v0)], input=archive, check=True)
+        run([str(v0 / "scripts/build"), "rustc"], stdout=subprocess.DEVNULL)
+    servers["rattle-http v0"] = (
+        lambda port, scratch: [str(v0 / "build/server"), str(port)],
+        "commit 066f470, before this rewrite: one connection at a time, no keep-alive",
+    )
+
+    if shutil.which("cargo"):
+        target = BUILD / "cargo"
+        command = ["cargo", "build", "--release", "--manifest-path",
+                   str(ROOT / "bench/servers/rust/Cargo.toml"), "--target-dir", str(target)]
+        try:
+            run(command + ["--offline"])
+        except subprocess.CalledProcessError:
+            run(command)
+        servers["hyper"] = (lambda port, scratch: [str(target / "release/hyper"), str(port)],
+                            "hyper 1.x on tokio, multi-threaded runtime")
+        servers["axum"] = (lambda port, scratch: [str(target / "release/axum"), str(port)],
+                           "axum 0.8 on tokio, multi-threaded runtime")
+
+    goroot = os.environ.get("GOROOT") or str(SCRATCH_PACKAGES / "usr/lib/go-1.26")
+    if Path(goroot, "bin/go").exists():
+        env = {**os.environ, "GOROOT": goroot, "GOFLAGS": "-mod=mod", "GOTOOLCHAIN": "local",
+               "GOCACHE": str(BUILD / "gocache"), "GOPATH": str(BUILD / "gopath")}
+        run([str(Path(goroot, "bin/go")), "build", "-o", str(BUILD / "go-server"), "."],
+            cwd=ROOT / "bench/servers/go", env=env)
+        version = subprocess.run([str(Path(goroot, "bin/go")), "version"], capture_output=True,
+                                 text=True, env=env).stdout.split()[2]
+        servers["go net/http"] = (lambda port, scratch: [str(BUILD / "go-server"), str(port)],
+                                  f"{version} standard library")
+
+    nginx = os.environ.get("NGINX") or str(SCRATCH_PACKAGES / "usr/sbin/nginx")
+    if Path(nginx).exists():
+        template = (ROOT / "bench/servers/nginx/nginx.conf.in").read_text()
+        version = subprocess.run([nginx, "-v"], capture_output=True, text=True).stderr.strip()
+
+        def start_nginx(port, scratch):
+            config = (template.replace("@PORT@", str(port)).replace("@SCRATCH@", str(scratch))
+                      .replace("@WORKERS@", str(cpu_count(SERVER_CPUS))))
+            path = Path(scratch, "nginx.conf")
+            path.write_text(config)
+            return [nginx, "-p", str(scratch), "-c", str(path), "-e", str(Path(scratch, "error.log"))]
+
+        servers["nginx"] = (start_nginx, f"{version.split(': ')[-1]}, `return 200` from config, "
+                            f"{cpu_count(SERVER_CPUS)} workers")
+
+    if shutil.which("node"):
+        version = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip()
+        servers["node http"] = (lambda port, scratch: ["node", str(ROOT / "bench/servers/node/server.js"),
+                                                       str(port)], f"Node.js {version}, one process")
+
+    if shutil.which("javac") and shutil.which("java"):
+        classes = BUILD / "java"
+        classes.mkdir(exist_ok=True)
+        run(["javac", "-d", str(classes), str(ROOT / "bench/servers/java/Server.java")])
+        version = subprocess.run(["java", "-version"], capture_output=True, text=True).stderr.split('"')[1]
+        servers["java httpserver"] = (
+            lambda port, scratch: ["java", "-Dsun.net.httpserver.nodelay=true", "-cp", str(classes),
+                                   "Server", str(port)],
+            f"JDK {version} com.sun.net.httpserver on virtual threads")
+
+    servers["python http.server"] = (
+        lambda port, scratch: [sys.executable, str(ROOT / "bench/servers/python/server.py"), str(port)],
+        f"Python {platform.python_version()} ThreadingHTTPServer")
+
+    if only:
+        servers = {name: value for name, value in servers.items() if name in only}
+    return servers
+
+
+def path_for(server, path):
+    # v0 has no /plaintext; /health is its closest route, a 15-byte JSON reply.
+    return "/health" if server == "rattle-http v0" else path
+
+
+def wait_ready(port, process, path="/plaintext", timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("server exited at startup")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1) as s:
+                s.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
+                reply = s.recv(4096)
+                if b" 200 " in reply.split(b"\r\n", 1)[0]:
+                    return
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise RuntimeError("server did not answer")
+
+
+def tree_memory_kib(pid):
+    """Peak resident memory of a process and its children, in KiB."""
+    total = 0
+    pids = [pid]
+    try:
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        pids += [int(child) for child in children]
+    except OSError:
+        pass
+    for each in pids:
+        try:
+            for line in Path(f"/proc/{each}/status").read_text().splitlines():
+                if line.startswith("VmHWM:"):
+                    total += int(line.split()[1])
+        except OSError:
+            pass
+    return total
+
+
+def measure(server, scenario, port, duration, warmup):
+    name, path, connections, pipeline, close = scenario
+    command = ["taskset", "-c", CLIENT_CPUS, str(BUILD / "loadgen"), f"127.0.0.1:{port}", path_for(server, path),
+               "--connections", str(connections), "--duration", str(duration),
+               "--warmup", str(warmup), "--pipeline", str(pipeline), "--json"]
+    if close:
+        command.append("--close")
+    output = subprocess.run(command, capture_output=True, text=True, timeout=duration + warmup + 60)
+    result = json.loads(output.stdout.strip().splitlines()[-1])
+    log(f"  {server:20} {name:36} {result['rps']:>12,.0f} req/s  p99 {result['p99_us']:>9,.0f} us"
+        f"  errors {result['bad_status'] + result['failures']}")
+    return result
+
+
+def supports(server, scenario):
+    # v0 closes every connection, so only the connection-per-request case is comparable.
+    return server != "rattle-http v0" or scenario[4]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--duration", type=float, default=8)
+    parser.add_argument("--warmup", type=float, default=2)
+    parser.add_argument("--only", default="")
+    parser.add_argument("--quick", action="store_true", help="one round of 3 s runs")
+    args = parser.parse_args()
+    if args.quick:
+        args.rounds, args.duration, args.warmup = 1, 3, 1
+    only = [name.strip() for name in args.only.split(",") if name.strip()]
+
+    servers = build_all(only)
+    log("servers:", ", ".join(servers))
+    results = {name: {scenario[0]: [] for scenario in SCENARIOS} for name in servers}
+    memory = {name: [] for name in servers}
+    order = list(servers)
+    rng = random.Random(20261221)
+    for round_number in range(args.rounds):
+        rng.shuffle(order)
+        log(f"round {round_number + 1}/{args.rounds}: {', '.join(order)}")
+        for name in order:
+            start, _ = servers[name]
+            with tempfile.TemporaryDirectory() as scratch:
+                port = free_port()
+                argv = ["taskset", "-c", SERVER_CPUS] + start(port, scratch)
+                process = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           start_new_session=True)
+                try:
+                    wait_ready(port, process, path_for(name, "/plaintext"))
+                    for scenario in SCENARIOS:
+                        if supports(name, scenario):
+                            results[name][scenario[0]].append(
+                                measure(name, scenario, port, args.duration, args.warmup))
+                    memory[name].append(tree_memory_kib(process.pid))
+                finally:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
+    machine = {
+        "cpu": next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                     if line.startswith("model name")), platform.processor()),
+        "kernel": platform.release(),
+        "server_cpus": SERVER_CPUS,
+        "client_cpus": CLIENT_CPUS,
+        "load_before": os.getloadavg(),
+        "rounds": args.rounds,
+        "duration_s": args.duration,
+        "warmup_s": args.warmup,
+    }
+    out = ROOT / "bench/results"
+    out.mkdir(parents=True, exist_ok=True)
+    raw = {"machine": machine, "servers": {name: servers[name][1] for name in servers},
+           "results": results, "peak_rss_kib": memory}
+    (out / f"{stamp}.json").write_text(json.dumps(raw, indent=1) + "\n")
+    report = render(raw)
+    (out / f"{stamp}.md").write_text(report)
+    print(report)
+
+
+def median_of(runs, key):
+    return statistics.median(run[key] for run in runs) if runs else None
+
+
+def render(raw):
+    servers = list(raw["servers"])
+    lines = []
+    machine = raw["machine"]
+    lines.append(f"Machine: {machine['cpu']}, Linux {machine['kernel']}. Servers on CPUs "
+                 f"{machine['server_cpus']}, load generator on {machine['client_cpus']}. Median of "
+                 f"{machine['rounds']} rounds of {machine['duration_s']:g} s after {machine['warmup_s']:g} s "
+                 f"of warmup. Load average at the end: {', '.join(f'{x:.1f}' for x in machine['load_before'])}.")
+    lines.append("")
+    lines.append("Requests per second (higher is better):")
+    lines.append("")
+    lines.append("| Scenario | " + " | ".join(servers) + " |")
+    lines.append("|---|" + "---:|" * len(servers))
+    for scenario in SCENARIOS:
+        row = [scenario[0]]
+        for name in servers:
+            value = median_of(raw["results"][name][scenario[0]], "rps")
+            row.append("–" if value is None else f"{value:,.0f}")
+        lines.append("| " + " | ".join(row) + " |")
+    lines.append("")
+    lines.append("p99 latency in microseconds (lower is better):")
+    lines.append("")
+    lines.append("| Scenario | " + " | ".join(servers) + " |")
+    lines.append("|---|" + "---:|" * len(servers))
+    for scenario in SCENARIOS:
+        row = [scenario[0]]
+        for name in servers:
+            value = median_of(raw["results"][name][scenario[0]], "p99_us")
+            row.append("–" if value is None else f"{value:,.0f}")
+        lines.append("| " + " | ".join(row) + " |")
+    lines.append("")
+    errors = []
+    for name in servers:
+        for scenario in SCENARIOS:
+            for run_result in raw["results"][name][scenario[0]]:
+                count = run_result["bad_status"] + run_result["failures"]
+                if count:
+                    errors.append(f"{name} / {scenario[0]}: {count}")
+    lines.append("Errors (non-200 or failed requests): " + ("; ".join(errors) if errors else "none") + ".")
+    lines.append("")
+    lines.append("| Server | Version | Peak RSS (MiB) |")
+    lines.append("|---|---|---:|")
+    for name in servers:
+        peak = max(raw["peak_rss_kib"][name]) / 1024 if raw["peak_rss_kib"][name] else 0
+        lines.append(f"| {name} | {raw['servers'][name]} | {peak:,.1f} |")
+    return "\n".join(lines) + "\n"
+
+
+if __name__ == "__main__":
+    main()

@@ -7,7 +7,9 @@ use std::time::Duration;
 pub struct Config {
     /// TCP port on 127.0.0.1. Zero lets the system pick a free one.
     pub port: u16,
-    /// Worker threads, each serving one connection at a time.
+    /// Worker threads, each serving one connection at a time. A kept-alive
+    /// connection holds its worker until it closes or idles out, so this is
+    /// also how many clients can keep connections open at once.
     pub workers: usize,
     /// Accepted connections that may wait for a worker. Beyond that, a new
     /// connection gets 503 at once.
@@ -128,10 +130,11 @@ impl Default for Config {
             Ok(count) => count.get(),
             Err(_) => 4,
         };
-        let workers = if cores >= 32 { 64 } else { cores * 2 };
+        // Mostly blocked threads are cheap, so be generous.
+        let workers = if cores * 8 > 256 { cores * 8 } else { 256 };
         Config {
             port: 8080,
-            workers: if workers < 4 { 4 } else { workers },
+            workers: if workers > 1024 { 1024 } else { workers },
             backlog: 1024,
             max_head: 16 * 1024,
             max_headers: 100,

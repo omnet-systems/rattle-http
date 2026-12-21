@@ -3,14 +3,15 @@
 //!
 //! Every resource is bounded: the workers, the queue, the bytes of each
 //! request and the time each may take. When the queue is full a new
-//! connection gets 503 at once, and while connections wait, a worker closes
-//! its connection after the current response so that others get a turn.
+//! connection gets 503 at once, and while connections wait with no idle worker
+//! to take them, a worker closes its connection after the current response
+//! so that others get a turn.
 
 use super::app::App;
 use super::config::Config;
 use super::encoding::http_date;
 use super::method::Method;
-use super::parse::{Buffer, ParseError, read_request};
+use super::parse::{Buffer, ParseError, TcpWire, read_request};
 use super::response::{Frame, Response};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -26,6 +27,8 @@ struct Shared {
     queue: Mutex<VecDeque<(TcpStream, SocketAddr)>>,
     ready: Condvar,
     queued: AtomicUsize,
+    /// Workers waiting for a connection.
+    idle: AtomicUsize,
     stopping: AtomicBool,
     next_id: AtomicU64,
 }
@@ -73,6 +76,7 @@ pub fn start(app: App, config: Config) -> std::io::Result<Running> {
         queue: Mutex::new(VecDeque::new()),
         ready: Condvar::new(),
         queued: AtomicUsize::new(0),
+        idle: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
         next_id: AtomicU64::new(1),
     });
@@ -164,10 +168,12 @@ fn work(shared: &Shared) {
                 if shared.stopping.load(Ordering::SeqCst) {
                     break None;
                 }
+                shared.idle.fetch_add(1, Ordering::SeqCst);
                 queue = match shared.ready.wait(queue) {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
+                shared.idle.fetch_sub(1, Ordering::SeqCst);
             }
         };
         match next {
@@ -204,13 +210,13 @@ impl Clock {
     }
 }
 
-fn serve_connection(shared: &Shared, mut stream: TcpStream, peer: SocketAddr, clock: &mut Clock) {
+fn serve_connection(shared: &Shared, stream: TcpStream, peer: SocketAddr, clock: &mut Clock) {
     let config = &shared.config;
     if stream.set_write_timeout(Some(config.write_timeout)).is_err() {
         return;
     }
+    let mut wire = TcpWire::new(stream);
     let mut buffer = Buffer::new();
-    let mut out: Vec<u8> = Vec::with_capacity(4096);
     let mut served = 0usize;
     loop {
         let idle = if served == 0 {
@@ -218,23 +224,29 @@ fn serve_connection(shared: &Shared, mut stream: TcpStream, peer: SocketAddr, cl
         } else {
             config.idle_timeout
         };
-        let mut request = match read_request(&mut stream, &mut buffer, config, idle) {
+        let mut request = match read_request(&mut wire, &mut buffer, config, idle) {
             Ok(request) => request,
             Err(error) => {
-                if let Some(response) = error.response() {
-                    if config.access_log {
-                        eprintln!("- {} refused: {:?} -> {}", peer, error, response.status);
+                match error.response() {
+                    Some(response) => {
+                        if config.access_log {
+                            eprintln!("- {} refused: {:?} -> {}", peer, error, response.status);
+                        }
+                        // After any replies to earlier pipelined requests.
+                        let frame = Frame {
+                            include_body: true,
+                            keep_alive: false,
+                            announce_keep_alive: false,
+                            date: clock.now(),
+                            request_id: 0,
+                        };
+                        response.encode_into(&mut wire.pending, &frame);
+                        let bytes = std::mem::take(&mut wire.pending);
+                        close_after(wire.stream, &bytes, error);
                     }
-                    out.clear();
-                    let frame = Frame {
-                        include_body: true,
-                        keep_alive: false,
-                        announce_keep_alive: false,
-                        date: clock.now(),
-                        request_id: 0,
-                    };
-                    response.encode_into(&mut out, &frame);
-                    close_after(stream, &out, error);
+                    None => {
+                        let _ = wire.flush();
+                    }
                 }
                 return;
             }
@@ -252,7 +264,7 @@ fn serve_connection(shared: &Shared, mut stream: TcpStream, peer: SocketAddr, cl
         let keep_alive = request.wants_keep_alive()
             && served < config.max_requests_per_connection
             && !shared.stopping.load(Ordering::Relaxed)
-            && shared.queued.load(Ordering::Relaxed) == 0
+            && !others_waiting(shared)
             && response.status != 421;
         let frame = Frame {
             include_body: request.method != Method::Head,
@@ -261,9 +273,14 @@ fn serve_connection(shared: &Shared, mut stream: TcpStream, peer: SocketAddr, cl
             date: clock.now(),
             request_id: request.id,
         };
-        out.clear();
-        response.encode_into(&mut out, &frame);
-        let written = stream.write_all(&out);
+        // Held back until the next read has to wait, so that replies to
+        // pipelined requests leave together.
+        response.encode_into(&mut wire.pending, &frame);
+        let written = if !keep_alive || wire.pending.len() >= 64 * 1024 {
+            wire.flush()
+        } else {
+            Ok(())
+        };
         if config.access_log {
             eprintln!(
                 "{} {} {} {} -> {} {}B {}us",
@@ -277,10 +294,16 @@ fn serve_connection(shared: &Shared, mut stream: TcpStream, peer: SocketAddr, cl
             );
         }
         if written.is_err() || !keep_alive {
-            let _ = stream.shutdown(Shutdown::Write);
+            let _ = wire.stream.shutdown(Shutdown::Write);
             return;
         }
     }
+}
+
+/// Whether accepted connections wait with no idle worker to take them, in
+/// which case a worker gives up its kept-alive connection to be fair.
+fn others_waiting(shared: &Shared) -> bool {
+    shared.queued.load(Ordering::Relaxed) > shared.idle.load(Ordering::Relaxed)
 }
 
 /// Sends a final error, then reads and drops what the client still sends for

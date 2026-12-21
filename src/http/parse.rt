@@ -22,7 +22,38 @@ pub trait Wire {
     fn write_all_bytes(&mut self, bytes: &[u8]) -> io::Result<()>;
 }
 
-impl Wire for std::net::TcpStream {
+/// A TCP connection that remembers its read timeout, so that setting the
+/// same one again costs no system call, and that holds replies back until it
+/// has to wait for the client. Replies to pipelined requests then leave in
+/// one write, and a client never waits on a reply that is held back.
+pub struct TcpWire {
+    pub stream: std::net::TcpStream,
+    timeout: Option<Duration>,
+    /// Encoded replies not yet written.
+    pub pending: Vec<u8>,
+}
+
+impl TcpWire {
+    pub fn new(stream: std::net::TcpStream) -> TcpWire {
+        TcpWire {
+            stream,
+            timeout: None,
+            pending: Vec::with_capacity(4096),
+        }
+    }
+
+    /// Writes the replies held back.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let result = io::Write::write_all(&mut self.stream, &self.pending);
+        self.pending.clear();
+        result
+    }
+}
+
+impl Wire for TcpWire {
     fn read_some(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
         // A zero timeout means "forever" to the socket, so wait a moment.
         let timeout = if timeout.is_zero() {
@@ -30,12 +61,17 @@ impl Wire for std::net::TcpStream {
         } else {
             timeout
         };
-        self.set_read_timeout(Some(timeout))?;
-        io::Read::read(self, buffer)
+        self.flush()?;
+        if self.timeout != Some(timeout) {
+            self.stream.set_read_timeout(Some(timeout))?;
+            self.timeout = Some(timeout);
+        }
+        io::Read::read(&mut self.stream, buffer)
     }
 
     fn write_all_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        io::Write::write_all(self, bytes)
+        self.flush()?;
+        io::Write::write_all(&mut self.stream, bytes)
     }
 }
 
@@ -138,13 +174,18 @@ impl Buffer {
         if now >= deadline {
             return Err(ParseError::Timeout);
         }
+        self.fill_within(wire, most, deadline - now)
+    }
+
+    /// Reads more bytes, at most `most`, waiting at most `timeout`.
+    fn fill_within<W: Wire>(&mut self, wire: &mut W, most: usize, timeout: Duration) -> Result<usize, ParseError> {
         self.compact();
         let mut chunk = [0u8; 16 * 1024];
         let want = if most < chunk.len() { most } else { chunk.len() };
         if want == 0 {
             return Ok(0);
         }
-        match wire.read_some(&mut chunk[..want], deadline - now) {
+        match wire.read_some(&mut chunk[..want], timeout) {
             Ok(count) => {
                 self.bytes.extend_from_slice(&chunk[..count]);
                 Ok(count)
@@ -187,8 +228,8 @@ pub fn read_request<W: Wire>(
 ) -> Result<Request, ParseError> {
     // Wait for a first byte, which may already be buffered.
     if buffer.is_empty() {
-        let deadline = Instant::now() + idle;
-        match buffer.fill(wire, config.max_head, deadline) {
+        // The same timeout each time, so the socket keeps it.
+        match buffer.fill_within(wire, config.max_head, idle) {
             Ok(0) => return Err(ParseError::Closed),
             Ok(_) => {}
             Err(ParseError::Timeout) => return Err(ParseError::Closed),

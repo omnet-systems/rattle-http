@@ -92,22 +92,24 @@ impl Router {
             Some(segments) => segments,
             None => return Found::BadPath,
         };
-        let mut best: Option<(&Route, Vec<(String, String)>, Vec<u8>)> = None;
+        let mut best: Option<&Route> = None;
         for route in self.routes.iter() {
-            if let Some((params, score)) = match_route(&route.segments, &segments) {
-                let better = match &best {
-                    Some((_, _, best_score)) => score > *best_score,
-                    None => true,
-                };
-                if better {
-                    best = Some((route, params, score));
-                }
+            if !matches(&route.segments, &segments) {
+                continue;
+            }
+            let better = match best {
+                Some(current) => more_specific(&route.segments, &current.segments),
+                None => true,
+            };
+            if better {
+                best = Some(route);
             }
         }
-        let (route, params) = match best {
-            Some((route, params, _)) => (route, params),
+        let route = match best {
+            Some(route) => route,
             None => return Found::NotFound,
         };
+        let params = params_of(&route.segments, segments);
         for (routed, handler) in route.handlers.iter() {
             if *routed == method {
                 return Found::Handler(handler, params);
@@ -217,40 +219,74 @@ pub fn split_path(raw_path: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
-/// The parameters and a score, if `pattern` matches `path`. Scores compare
-/// segment by segment: 3 for literal text, 2 for a parameter, 1 for a rest.
-fn match_route(pattern: &[Segment], path: &[String]) -> Option<(Vec<(String, String)>, Vec<u8>)> {
-    let mut params: Vec<(String, String)> = Vec::new();
-    let mut score: Vec<u8> = Vec::with_capacity(pattern.len());
+/// Whether `pattern` matches `path`, without allocating.
+fn matches(pattern: &[Segment], path: &[String]) -> bool {
     let mut i = 0usize;
     while i < pattern.len() {
         match &pattern[i] {
             Segment::Literal(text) => {
                 if i >= path.len() || path[i] != *text {
-                    return None;
+                    return false;
                 }
-                score.push(3);
             }
-            Segment::Param(name) => {
+            Segment::Param(_) => {
                 if i >= path.len() || path[i].is_empty() {
-                    return None;
+                    return false;
                 }
-                params.push((name.clone(), path[i].clone()));
-                score.push(2);
+            }
+            Segment::Rest(_) => return true,
+        }
+        i += 1;
+    }
+    path.len() == pattern.len()
+}
+
+/// How specific a segment is: literal text over a parameter over a rest.
+fn rank(segment: &Segment) -> u8 {
+    match segment {
+        Segment::Literal(_) => 3,
+        Segment::Param(_) => 2,
+        Segment::Rest(_) => 1,
+    }
+}
+
+/// Whether `a` beats `b` when both match: compare segment ranks from the
+/// left, and then the longer pattern wins.
+fn more_specific(a: &[Segment], b: &[Segment]) -> bool {
+    let mut i = 0usize;
+    while i < a.len() && i < b.len() {
+        let (left, right) = (rank(&a[i]), rank(&b[i]));
+        if left != right {
+            return left > right;
+        }
+        i += 1;
+    }
+    a.len() > b.len()
+}
+
+/// The parameters of a pattern that matches `path`, taking the path's
+/// segments.
+fn params_of(pattern: &[Segment], path: Vec<String>) -> Vec<(String, String)> {
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+    let mut path = path;
+    while i < pattern.len() {
+        match &pattern[i] {
+            Segment::Literal(_) => {}
+            Segment::Param(name) => {
+                if i < path.len() {
+                    params.push((name.clone(), std::mem::take(&mut path[i])));
+                }
             }
             Segment::Rest(name) => {
                 let rest = if i < path.len() { path[i..].join("/") } else { String::new() };
                 params.push((name.clone(), rest));
-                score.push(1);
-                return Some((params, score));
+                return params;
             }
         }
         i += 1;
     }
-    if path.len() != pattern.len() {
-        return None;
-    }
-    Some((params, score))
+    params
 }
 
 #[cfg(test)]
