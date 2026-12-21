@@ -5,7 +5,7 @@
 - `GET /plaintext` → `Hello, World!` as `text/plain`
 - `GET /json` → `{"message":"Hello, World!"}` as `application/json`, serialized on each request, except by nginx
 
-Results are in [`results/`](results), one JSON file of raw runs and one Markdown table per run.
+Each run writes `bench/results/<date>.json`, the raw runs, and `bench/results/<date>.md`, a report. Publish only runs from a dedicated, otherwise idle machine.
 
 ## Servers
 
@@ -42,7 +42,7 @@ for d in *.deb; do dpkg -x "$d" root; done
 ## Caveats
 
 - **One machine.** The client and server share caches, memory bandwidth and the kernel's loopback path. Absolute numbers say little about other hardware. The ranking is more meaningful.
-- **Noise.** Note the load average in each report. The published run shared the machine with a long background build.
+- **Noise.** Each report gives the load average at the end of the run. Other work on the machine skews results, so benchmark on an otherwise idle machine.
 - **Not the same work.** rattle-http sends six security headers, `Date` and `X-Request-Id` on every response, a 376-byte response head for `/plaintext` where hyper sends 136. nginx runs no application code at all. Go, Node and Java add `Date`.
 - **rattle-http's build.** The numbers are for the rustc compatibility build, which keeps the dialect's overflow checks and abort-on-panic. The native Rattle build isn't measured yet.
 - **axum and pipelining.** axum runs on hyper but served about 25,000 pipelined requests per second where hyper served over 600,000. We haven't found out why, and report the number as measured, with axum's default `axum::serve`.

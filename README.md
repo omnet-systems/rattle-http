@@ -50,21 +50,9 @@ The [guide](docs/GUIDE.md) covers all of it, and [src/main.rt](src/main.rt) is a
 
 ## Performance
 
-Requests per second on one laptop (Intel Core 7 150U), rattle-http's compatibility build against other servers on the same routes. Median of three 8-second rounds, from [the full report](bench/results/2026-12-21-1655.md):
+`scripts/bench` compares rattle-http with nginx, hyper, axum, Go's `net/http`, Node.js, the JDK's built-in server and Python's `http.server`, on the TechEmpower `/plaintext` and `/json` routes, with and without keep-alive and pipelining. See [the method and caveats](bench/README.md).
 
-| Scenario | rattle-http | hyper | nginx | axum | Go | Node | Java | Python |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `/plaintext`, 1 connection | 58,500 | **59,154** | 57,704 | 56,574 | 38,855 | 53,552 | 31,817 | 20,703 |
-| `/plaintext`, 16 connections | **245,694** | 192,143 | 214,660 | 153,041 | 197,089 | 102,800 | 146,360 | 15,014 |
-| `/plaintext`, 64 connections | 213,985 | 178,868 | **237,547** | 158,004 | 177,546 | 99,301 | 134,285 | 12,245 |
-| `/plaintext`, 256 connections | 150,715 | 164,425 | **182,894** | 152,042 | 131,886 | 74,225 | 99,972 | 9,747 |
-| `/json`, 64 connections | 186,448 | 190,420 | **255,685** | 152,666 | 167,859 | 95,527 | 146,508 | 12,732 |
-| `/plaintext`, 64 connections, pipelined 16 deep | 600,152 | **617,675** | 489,462 | 24,908 | 226,913 | 136,223 | 148,485 | 13,238 |
-| `/plaintext`, new connection per request, 16 clients | 71,436 | 63,846 | **73,214** | 52,488 | 59,553 | 35,674 | 23,077 | 3,352 |
-
-rattle-http led with 16 connections, and was within 3% of the fastest server with one connection, with pipelining and with a new connection per request. nginx, which answered from its configuration without running any application code, led at 64 and 256 connections and on `/json`. Against hyper, the strongest of the other application servers, rattle-http was ahead at 16 and 64 connections and on new connections, and 1–8% behind in the other four cases. Its p99 latency was at most 34% above hyper's, and lower with 16 connections, and it peaked at 13.5 MiB of memory. Compared with the first version of this repository, which served one connection at a time, it handled 33% more new connections per second.
-
-Read the [method and caveats](bench/README.md) before quoting these. The machine was busy with another long build, with a load average up to 45, so expect noise between runs. rattle-http sends a 376-byte response head where hyper sends 136, mostly security headers, and the native Rattle build isn't measured yet. Run `scripts/bench` to reproduce.
+Results will be published after a run on a dedicated, otherwise idle machine. Runs so far shared a busy laptop, so their numbers aren't comparable enough to quote.
 
 ## Try it
 
@@ -114,5 +102,7 @@ The code only uses library items that exist in Rattle's standard library and tha
 ## Limits
 
 No TLS, HTTP/2, WebSockets, compression or response streaming. Bodies are held in memory, up to 1 MiB by default. Each connection holds a worker thread, 256 by default, so many idle connections can crowd out new ones until they time out.
+
+The thread per connection is deliberate. Rattle's library has epoll, but as raw system calls whose contracts each caller must prove, and with no supported way to get a socket's file descriptor. Blocking sockets, threads and locks are the part of the library that the dialect's own tests exercise and that a proved build can use without handwritten proofs. An event loop can come once the library offers one.
 
 [MIT](LICENSE) · [OMNET Systems](https://github.com/omnet-systems) · [Rattle Migrate](https://github.com/omnet-systems/rattle-migrate)

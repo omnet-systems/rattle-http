@@ -227,7 +227,17 @@ def supports(server, scenario):
     return server != "rattle-http v0" or scenario[4]
 
 
+def stop_on_sigterm():
+    """Turns SIGTERM into SystemExit, so that `finally` blocks stop the
+    server under test instead of leaving it running."""
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGHUP, handler)
+
+
 def main():
+    stop_on_sigterm()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--duration", type=float, default=8)
