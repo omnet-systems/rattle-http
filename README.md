@@ -50,7 +50,19 @@ The [guide](docs/GUIDE.md) covers all of it, and [examples/notes/main.rt](exampl
 
 `scripts/bench` compares rattle-http with nginx, hyper, axum, Go's `net/http`, Node.js, the JDK's built-in server and Python's `http.server`, on the TechEmpower `/plaintext` and `/json` routes, with and without keep-alive and pipelining. See [the method and caveats](bench/README.md).
 
-Results will be published after a run on a dedicated, otherwise idle machine. Runs so far shared a busy laptop, so their numbers aren't comparable enough to quote.
+The latest run, on an Intel Core 7 150U laptop with nothing else running (servers on CPUs 0-5, load generator on 6-11, median of 3 rounds of 8 s). The full report, with latencies, errors and memory, is [bench/results/2026-12-21-2030.md](bench/results/2026-12-21-2030.md).
+
+| Requests per second | rattle-http | nginx | hyper | axum | Go | Node | Java | Python |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| plaintext, 1 connection | **84,880** | 65,659 | 68,645 | 66,904 | 45,079 | 59,424 | 40,334 | 25,937 |
+| plaintext, 16 connections | 372,967 | **383,896** | 325,581 | 310,789 | 282,606 | 125,554 | 208,681 | 9,660 |
+| plaintext, 64 connections | 326,534 | **341,454** | 289,437 | 277,729 | 243,638 | 125,334 | 195,093 | 9,028 |
+| plaintext, 256 connections | 247,216 | **252,268** | 214,468 | 204,519 | 189,332 | 84,766 | 143,611 | 8,332 |
+| json, 64 connections | 319,435 | **341,158** | 283,987 | 274,036 | 230,195 | 120,938 | 196,391 | 8,293 |
+| plaintext, 64 connections, pipelined ×16 | **824,375** | 698,144 | 732,126 | 24,746 | 349,688 | 168,305 | 212,960 | 10,356 |
+| plaintext, a new connection each | 97,006 | **97,220** | 83,002 | 91,076 | 81,304 | 44,657 | 24,724 | 3,773 |
+
+rattle-http leads with one connection and with pipelining, is within 5% of nginx elsewhere (within 7% on `/json`), and is ahead of hyper, axum and Go in every scenario. Its weak spot is tail latency under many connections: at 64 and 256 connections its p99 is about 1.7 to 1.9 times hyper's, the cost of a thread per connection (see [Limits](#limits)). It used 22 MiB at peak, against 9 for hyper and 36 for nginx.
 
 ## Try it
 
