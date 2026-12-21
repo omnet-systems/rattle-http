@@ -334,3 +334,84 @@ fn close_after(mut stream: TcpStream, bytes: &[u8], error: ParseError) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::request::Request;
+    use super::*;
+
+    fn exchange(address: SocketAddr, raw: &[u8]) -> String {
+        let mut stream = match TcpStream::connect(address) {
+            Ok(stream) => stream,
+            Err(_) => return String::new(),
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.write_all(raw);
+        let mut bytes: Vec<u8> = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        String::from_utf8(bytes).unwrap_or_default()
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.get("/x", |_request: &Request| Response::text(200, "x"));
+        app
+    }
+
+    #[test]
+    fn serves_then_shuts_down() {
+        let config = Config::default()
+            .port(0)
+            .workers(2)
+            .access_log(false)
+            .idle_timeout(Duration::from_millis(200));
+        let running = app().bind(config).ok().unwrap();
+        let address = running.local_addr();
+        let reply = exchange(address, b"GET /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(reply.ends_with("\r\n\r\nx"));
+        assert!(reply.contains("\r\nX-Request-Id: 1\r\n"));
+        running.shutdown();
+        assert!(TcpStream::connect(address).is_err());
+    }
+
+    #[test]
+    fn refuses_when_the_queue_is_full() {
+        let config = Config::default()
+            .port(0)
+            .workers(1)
+            .backlog(1)
+            .access_log(false)
+            .request_timeout(Duration::from_secs(3));
+        let running = app().bind(config).ok().unwrap();
+        let address = running.local_addr();
+        // The only worker waits for the rest of this request.
+        let mut busy = TcpStream::connect(address).ok().unwrap();
+        busy.write_all(b"GET /x HTTP/1.1\r\n").ok().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        // This one waits in the queue.
+        let mut queued = TcpStream::connect(address).ok().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        // And this one finds the queue full.
+        let refused = exchange(address, b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(refused.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(refused.contains("\r\nRetry-After: 1\r\n"));
+        // Finishing the first request frees the worker for the queued one.
+        // It closes its connection, since another waits.
+        busy.write_all(b"Host: localhost\r\n\r\n").ok().unwrap();
+        let mut first = String::new();
+        let _ = busy.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = busy.read_to_string(&mut first);
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(first.contains("\r\nConnection: close\r\n"));
+        queued
+            .write_all(b"GET /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .ok()
+            .unwrap();
+        let mut second = String::new();
+        let _ = queued.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = queued.read_to_string(&mut second);
+        assert!(second.starts_with("HTTP/1.1 200 OK\r\n"));
+        running.shutdown();
+    }
+}

@@ -258,8 +258,7 @@ def refuses_smuggling(c):
 
 @test
 def checks_host(c):
-    evil = c.request("GET", "/health", headers={})
-    assert evil.status == 200
+    assert c.request("GET", "/health").status == 200  # Host: localhost
     reply, closed = c.closed_after(b"GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n")
     assert reply.status == 421 and closed
     reply = c.exchange(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n")
