@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Scores one server binary, to compare attempts while tuning.
+
+    scripts/climb [LABEL=BINARY ...] [--rounds N] [--duration S] [--scenarios c64,json,...]
+
+With no binary it runs build/server. All the servers stay up, and short runs alternate between them, so that
+the machine's heat falls on all alike. For each scenario it prints the median rate, the median ratio to the
+first server's run in the same round with its standard error, and the p99 latency. The score is the geometric
+mean of the ratios. Every run is appended to build/climb.log. hyper and
+nginx, once scripts/bench has built them, can be named as `hyper` and `nginx`.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import signal
+import statistics
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("bench", str(ROOT / "scripts/bench"))
+spec = importlib.util.spec_from_loader("bench", loader)
+bench = importlib.util.module_from_spec(spec)
+loader.exec_module(bench)
+
+KEYS = {"c1": 0, "c16": 1, "c64": 2, "c256": 3, "json": 4, "pipe": 5, "close": 6}
+
+
+def command(binary, port, scratch):
+    if binary == "hyper":
+        return [str(ROOT / "build/bench/cargo/release/hyper"), str(port)]
+    if binary == "nginx":
+        nginx = os.environ.get("NGINX") or str(bench.SCRATCH_PACKAGES / "usr/sbin/nginx")
+        text = (ROOT / "bench/servers/nginx/nginx.conf.in").read_text()
+        for key, value in {"@PORT@": port, "@SCRATCH@": scratch, "@WORKERS@": bench.cpu_count(bench.SERVER_CPUS)}.items():
+            text = text.replace(key, str(value))
+        Path(scratch, "nginx.conf").write_text(text)
+        return [nginx, "-p", str(scratch), "-c", f"{scratch}/nginx.conf", "-e", f"{scratch}/error.log"]
+    path, *extra = binary.split(",")
+    return [str(Path(path).resolve()), str(port), "--quiet", *extra]
+
+
+def main():
+    bench.stop_on_sigterm()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("servers", nargs="*", default=["now=build/server"])
+    parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--duration", type=float, default=1.5)
+    parser.add_argument("--warmup", type=float, default=0.3)
+    parser.add_argument("--heat", type=float, default=15)
+    parser.add_argument("--scenarios", default=",".join(KEYS))
+    args = parser.parse_args()
+    bench.log = lambda *parts: None
+    servers = dict((s.split("=", 1) if "=" in s else (s, s)) for s in args.servers)
+    scenarios = args.scenarios.split(",")
+    names = list(servers)
+    runs = {name: {key: [] for key in scenarios} for name in names}
+    with tempfile.TemporaryDirectory() as scratch:
+        ports, processes = {}, []
+        try:
+            for name in names:
+                ports[name] = bench.free_port()
+                folder = Path(scratch, name)
+                folder.mkdir()
+                processes.append(subprocess.Popen(
+                    ["taskset", "-c", bench.SERVER_CPUS] + command(servers[name], ports[name], folder),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
+                bench.wait_ready(ports[name], processes[-1])
+            # Heat the machine first, so that no round gets a cool one's boost.
+            bench.measure(names[0], bench.SCENARIOS[2], ports[names[0]], args.heat, 0)
+            for round_number in range(args.rounds):
+                for key in scenarios:
+                    for name in names[:: 1 if round_number % 2 == 0 else -1]:
+                        runs[name][key].append(bench.measure(name, bench.SCENARIOS[KEYS[key]], ports[name],
+                                                             args.duration, args.warmup))
+        finally:
+            for process in processes:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+    with open(ROOT / "build/climb.log", "a") as out:
+        out.write(json.dumps({"at": time.strftime("%F %T"), "servers": servers, "runs": runs}) + "\n")
+    base = names[0]
+    print(f"{'':10}" + "".join(f"{key:>24}" for key in scenarios) + "   score")
+    for name in names:
+        cells, all_ratios = [], []
+        for key in scenarios:
+            # Each run against the base's run in the same round, which is seconds away.
+            ratios = [run["rps"] / other["rps"] for run, other in zip(runs[name][key], runs[base][key])]
+            ratio = statistics.median(ratios)
+            error = statistics.stdev(ratios) / math.sqrt(len(ratios)) * 100 if len(ratios) > 1 else 0
+            rate = statistics.median(run["rps"] for run in runs[name][key])
+            tail = statistics.median(run["p99_us"] for run in runs[name][key])
+            bad = sum(run["bad_status"] + run["failures"] for run in runs[name][key])
+            all_ratios.append(ratio)
+            cells.append(f"{rate / 1000:.0f}k {ratio:.3f}±{error:.1f}% {tail:.0f}us" + ("!" if bad else " "))
+        print(f"{name:10}" + "".join(f"{cell:>24}" for cell in cells)
+              + f"   {math.exp(statistics.mean(map(math.log, all_ratios))):.3f}")
+
+
+if __name__ == "__main__":
+    main()

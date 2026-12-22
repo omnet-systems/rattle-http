@@ -197,6 +197,29 @@ impl Buffer {
 
     /// Reads more bytes, at most `most`, waiting at most `timeout`.
     fn fill_within<W: Wire>(&mut self, wire: &mut W, most: usize, timeout: Duration) -> Result<usize, ParseError> {
+        match self.receive(most, |room: &mut [u8]| wire.read_some(room, timeout)) {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut {
+                    Err(ParseError::Timeout)
+                } else {
+                    Err(ParseError::Io)
+                }
+            }
+        }
+    }
+
+    /// Whether the buffer holds storage, used or not.
+    pub fn has_storage(&self) -> bool {
+        !self.bytes.is_empty()
+    }
+
+    /// Calls `read` once with room for at most `most` more bytes, and keeps
+    /// as many as it says that it read.
+    pub fn receive<R>(&mut self, most: usize, read: R) -> io::Result<usize>
+    where
+        R: FnOnce(&mut [u8]) -> io::Result<usize>,
+    {
         self.compact();
         let want = if most < READ_SIZE { most } else { READ_SIZE };
         if want == 0 {
@@ -208,20 +231,10 @@ impl Buffer {
             self.bytes.resize(grown, 0);
         }
         let end = self.end;
-        match wire.read_some(&mut self.bytes[end..end + want], timeout) {
-            Ok(count) => {
-                let count = if count > want { want } else { count };
-                self.end += count;
-                Ok(count)
-            }
-            Err(error) => {
-                if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut {
-                    Err(ParseError::Timeout)
-                } else {
-                    Err(ParseError::Io)
-                }
-            }
-        }
+        let count = read(&mut self.bytes[end..end + want])?;
+        let count = if count > want { want } else { count };
+        self.end += count;
+        Ok(count)
     }
 }
 
@@ -300,8 +313,302 @@ impl Deadline {
     }
 }
 
-/// Reads one request. `idle` bounds the wait for its first byte, and
-/// `config.request_timeout` the wait for the rest once that came.
+/// What `Reader::advance` came to.
+pub enum Step {
+    Ready(Request),
+    /// The buffer holds no whole request. Read at most this many more bytes,
+    /// at least one, and call again.
+    More(usize),
+    /// The client waits for `100 Continue` before it sends the body. Send it
+    /// and call again.
+    Continue,
+}
+
+/// Reads requests out of a `Buffer` that something else fills, so that the
+/// same parser serves a blocking connection and an event loop. It remembers
+/// how far it got, and no byte is scanned again when more arrive.
+pub struct Reader {
+    /// Bytes of empty lines dropped before this request.
+    skipped: usize,
+    /// How much of the unfinished head was scanned.
+    scanned: usize,
+    /// A request whose body hasn't all arrived.
+    partial: Option<Partial>,
+}
+
+struct Partial {
+    head: Head,
+    body: Unread,
+}
+
+enum Unread {
+    /// Waiting for this many bytes, which gather in the buffer.
+    Length(usize),
+    Chunks(Chunks),
+}
+
+/// A chunked body so far.
+struct Chunks {
+    body: Vec<u8>,
+    next: Chunk,
+    /// How much of the unfinished line was scanned.
+    scanned: usize,
+    trailer_bytes: usize,
+}
+
+/// What comes next in a chunked body.
+#[derive(Clone, Copy)]
+enum Chunk {
+    Size,
+    /// This many bytes of the chunk's data.
+    Data(usize),
+    /// The empty line after a chunk's data.
+    DataEnd,
+    Trailer,
+}
+
+impl Reader {
+    pub fn new() -> Reader {
+        Reader {
+            skipped: 0,
+            scanned: 0,
+            partial: None,
+        }
+    }
+
+    /// Whether some of a request was taken from the buffer already.
+    pub fn midway(&self) -> bool {
+        self.partial.is_some() || self.skipped > 0
+    }
+
+    /// What it means that the client closed its side now, after `advance`
+    /// asked for more.
+    pub fn closed(&self, buffer: &Buffer) -> ParseError {
+        match &self.partial {
+            None => match buffer.pending() {
+                [] | [b'\r'] => ParseError::Closed,
+                _ => ParseError::BadRequest("connection closed mid-request"),
+            },
+            Some(partial) => match partial.body {
+                Unread::Length(_) => ParseError::BadRequest("body shorter than Content-Length"),
+                Unread::Chunks(_) => ParseError::BadRequest("connection closed mid-body"),
+            },
+        }
+    }
+
+    /// Takes the next request from `buffer`, or says what it needs first.
+    /// After an error the connection can't be used for more requests.
+    pub fn advance(&mut self, buffer: &mut Buffer, config: &Config) -> Result<Step, ParseError> {
+        if let Some(partial) = self.partial.take() {
+            return self.resume(partial, buffer, config);
+        }
+
+        // RFC 9112 asks servers to ignore empty lines before a request.
+        loop {
+            let pending = buffer.pending();
+            if pending.len() >= 2 && pending[0] == b'\r' && pending[1] == b'\n' {
+                buffer.consume(2);
+                self.skipped += 2;
+                if self.skipped > 64 {
+                    return Err(ParseError::BadRequest("too many empty lines"));
+                }
+                continue;
+            }
+            if pending.is_empty() || (pending.len() == 1 && pending[0] == b'\r') {
+                return Ok(Step::More(if config.max_head > 0 { config.max_head } else { 1 }));
+            }
+            break;
+        }
+
+        // A bare line feed is refused as soon as it arrives, rather than after
+        // waiting for a CRLF CRLF that a client using LF alone never sends.
+        let pending = buffer.pending();
+        let head_length = match scan_head(pending, self.scanned) {
+            HeadScan::End(end) => end,
+            HeadScan::BareLineFeed => return Err(ParseError::BadRequest("bare line feed")),
+            HeadScan::More => {
+                if pending.len() >= config.max_head {
+                    return Err(ParseError::HeadTooLarge);
+                }
+                self.scanned = pending.len();
+                return Ok(Step::More(config.max_head - pending.len()));
+            }
+        };
+        if head_length > config.max_head {
+            return Err(ParseError::HeadTooLarge);
+        }
+        let head = parse_head(&pending[..head_length], config)?;
+        buffer.consume(head_length);
+        self.skipped = 0;
+        self.scanned = 0;
+
+        let (body, waits) = match head.framing {
+            Framing::Length(0) => return Ok(Step::Ready(request(head, Vec::new(), config))),
+            Framing::Length(length) => (Unread::Length(length), buffer.pending().len() < length),
+            Framing::Chunked => {
+                let chunks = Chunks {
+                    body: Vec::new(),
+                    next: Chunk::Size,
+                    scanned: 0,
+                    trailer_bytes: 0,
+                };
+                (Unread::Chunks(chunks), buffer.is_empty())
+            }
+        };
+        let proceed = head.expects_continue && waits;
+        let partial = Partial { head, body };
+        if proceed {
+            self.partial = Some(partial);
+            return Ok(Step::Continue);
+        }
+        self.resume(partial, buffer, config)
+    }
+
+    /// Goes on with a request's body.
+    fn resume(&mut self, mut partial: Partial, buffer: &mut Buffer, config: &Config) -> Result<Step, ParseError> {
+        let (body, most) = match &mut partial.body {
+            Unread::Length(length) => {
+                let pending = buffer.pending();
+                if pending.len() >= *length {
+                    let body = pending[..*length].to_vec();
+                    buffer.consume(*length);
+                    (Some(body), 0)
+                } else {
+                    (None, *length - pending.len())
+                }
+            }
+            Unread::Chunks(chunks) => match chunks.advance(buffer, config)? {
+                0 => (Some(std::mem::take(&mut chunks.body)), 0),
+                most => (None, most),
+            },
+        };
+        match body {
+            Some(body) => Ok(Step::Ready(request(partial.head, body, config))),
+            None => {
+                self.partial = Some(partial);
+                Ok(Step::More(most))
+            }
+        }
+    }
+}
+
+fn request(head: Head, body: Vec<u8>, config: &Config) -> Request {
+    Request {
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        minor_version: head.minor_version,
+        headers: head.headers,
+        body,
+        params: Vec::new(),
+        peer: None,
+        id: 0,
+        max_pairs: config.max_pairs,
+    }
+}
+
+impl Chunks {
+    /// Decodes what `buffer` holds of the body, dropping chunk extensions and
+    /// trailers. Zero means that the body is whole; otherwise, how many more
+    /// bytes to read at most.
+    fn advance(&mut self, buffer: &mut Buffer, config: &Config) -> Result<usize, ParseError> {
+        loop {
+            match self.next {
+                Chunk::Size => {
+                    let line = match take_line(buffer, &mut self.scanned, 1024)? {
+                        Some(line) => line,
+                        None => return Ok(1026),
+                    };
+                    let size = parse_chunk_size(&line)?;
+                    if size == 0 {
+                        self.next = Chunk::Trailer;
+                        continue;
+                    }
+                    match self.body.len().checked_add(size) {
+                        Some(total) if total <= config.max_body => {}
+                        _ => return Err(ParseError::BodyTooLarge),
+                    }
+                    self.next = Chunk::Data(size);
+                }
+                Chunk::Data(left) => {
+                    let pending = buffer.pending();
+                    let count = if pending.len() < left { pending.len() } else { left };
+                    self.body.extend_from_slice(&pending[..count]);
+                    buffer.consume(count);
+                    if count < left {
+                        self.next = Chunk::Data(left - count);
+                        return Ok(left - count);
+                    }
+                    self.next = Chunk::DataEnd;
+                }
+                Chunk::DataEnd => {
+                    let line = match take_line(buffer, &mut self.scanned, 0)? {
+                        Some(line) => line,
+                        None => return Ok(2),
+                    };
+                    if !line.is_empty() {
+                        return Err(ParseError::BadRequest("chunk longer than its size"));
+                    }
+                    self.next = Chunk::Size;
+                }
+                Chunk::Trailer => {
+                    let line = match take_line(buffer, &mut self.scanned, config.max_head)? {
+                        Some(line) => line,
+                        None => return Ok(config.max_head.saturating_add(2)),
+                    };
+                    if line.is_empty() {
+                        return Ok(0);
+                    }
+                    self.trailer_bytes += line.len() + 2;
+                    if self.trailer_bytes > config.max_head {
+                        return Err(ParseError::HeadTooLarge);
+                    }
+                    check_trailer(&line)?;
+                }
+            }
+        }
+    }
+}
+
+fn check_trailer(line: &[u8]) -> Result<(), ParseError> {
+    let text = match std::str::from_utf8(line) {
+        Ok(text) => text,
+        Err(_) => return Err(ParseError::BadRequest("trailer is not UTF-8")),
+    };
+    match text.split_once(':') {
+        Some((name, value)) if is_token(name) && is_field_value(value) => Ok(()),
+        _ => Err(ParseError::BadRequest("bad trailer")),
+    }
+}
+
+/// Takes a line that ends in CRLF, at most `most` bytes long without it, and
+/// returns it without the CRLF, or None if it hasn't all arrived. `scanned`
+/// keeps how much of it was looked at.
+fn take_line(buffer: &mut Buffer, scanned: &mut usize, most: usize) -> Result<Option<Vec<u8>>, ParseError> {
+    let pending = buffer.pending();
+    let at = find_byte(pending, *scanned, pending.len(), b'\n');
+    if at < pending.len() {
+        if at == 0 || pending[at - 1] != b'\r' {
+            return Err(ParseError::BadRequest("bare line feed"));
+        }
+        if at - 1 > most {
+            return Err(ParseError::BadRequest("chunk line too long"));
+        }
+        let line = pending[..at - 1].to_vec();
+        buffer.consume(at + 1);
+        *scanned = 0;
+        return Ok(Some(line));
+    }
+    if pending.len() > most && pending.len() - most > 1 {
+        return Err(ParseError::BadRequest("chunk line too long"));
+    }
+    *scanned = pending.len();
+    Ok(None)
+}
+
+/// Reads one request from a blocking connection. `idle` bounds the wait for
+/// its first byte, and `config.request_timeout` the wait for the rest once
+/// that came.
 pub fn read_request<W: Wire>(
     wire: &mut W,
     buffer: &mut Buffer,
@@ -322,193 +629,25 @@ pub fn read_request<W: Wire>(
         timeout: config.request_timeout,
         at: None,
     };
-
-    // RFC 9112 asks servers to ignore empty lines before a request.
-    let mut skipped = 0usize;
+    let mut reader = Reader::new();
     loop {
-        let pending = buffer.pending();
-        if pending.len() >= 2 && pending[0] == b'\r' && pending[1] == b'\n' {
-            buffer.consume(2);
-            skipped += 2;
-            if skipped > 64 {
-                return Err(ParseError::BadRequest("too many empty lines"));
-            }
-            continue;
-        }
-        if pending.is_empty() || (pending.len() == 1 && pending[0] == b'\r') {
-            match buffer.fill(wire, config.max_head, deadline.get())? {
-                0 => return Err(ParseError::Closed),
-                _ => continue,
-            }
-        }
-        break;
-    }
-
-    // A bare line feed is refused as soon as it arrives, rather than after
-    // waiting for a CRLF CRLF that a client using LF alone never sends.
-    let mut scanned = 0usize;
-    let head_length = loop {
-        let pending = buffer.pending();
-        match scan_head(pending, scanned) {
-            HeadScan::End(end) => break end,
-            HeadScan::BareLineFeed => return Err(ParseError::BadRequest("bare line feed")),
-            HeadScan::More => {}
-        }
-        if pending.len() >= config.max_head {
-            return Err(ParseError::HeadTooLarge);
-        }
-        scanned = pending.len();
-        let room = config.max_head - pending.len();
-        if buffer.fill(wire, room, deadline.get())? == 0 {
-            return Err(ParseError::BadRequest("connection closed mid-request"));
-        }
-    };
-    if head_length > config.max_head {
-        return Err(ParseError::HeadTooLarge);
-    }
-    let head = parse_head(&buffer.pending()[..head_length], config)?;
-    buffer.consume(head_length);
-
-    let body = match head.framing {
-        Framing::Length(length) => {
-            if head.expects_continue && length > 0 && buffer.pending().len() < length {
-                send_continue(wire)?;
-            }
-            read_exact_body(wire, buffer, length, &mut deadline)?
-        }
-        Framing::Chunked => {
-            if head.expects_continue && buffer.is_empty() {
-                send_continue(wire)?;
-            }
-            read_chunked_body(wire, buffer, config, &mut deadline)?
-        }
-    };
-
-    Ok(Request {
-        method: head.method,
-        path: head.path,
-        query: head.query,
-        minor_version: head.minor_version,
-        headers: head.headers,
-        body,
-        params: Vec::new(),
-        peer: None,
-        id: 0,
-        max_pairs: config.max_pairs,
-    })
-}
-
-fn send_continue<W: Wire>(wire: &mut W) -> Result<(), ParseError> {
-    match wire.write_all_bytes(b"HTTP/1.1 100 Continue\r\n\r\n") {
-        Ok(()) => Ok(()),
-        Err(_) => Err(ParseError::Io),
-    }
-}
-
-fn read_exact_body<W: Wire>(
-    wire: &mut W,
-    buffer: &mut Buffer,
-    length: usize,
-    deadline: &mut Deadline,
-) -> Result<Vec<u8>, ParseError> {
-    while buffer.pending().len() < length {
-        let missing = length - buffer.pending().len();
-        if buffer.fill(wire, missing, deadline.get())? == 0 {
-            return Err(ParseError::BadRequest("body shorter than Content-Length"));
-        }
-    }
-    let body = buffer.pending()[..length].to_vec();
-    buffer.consume(length);
-    Ok(body)
-}
-
-/// Reads a line ending in CRLF, at most `most` bytes long without it, and
-/// returns it without the CRLF.
-fn read_line<W: Wire>(
-    wire: &mut W,
-    buffer: &mut Buffer,
-    most: usize,
-    deadline: &mut Deadline,
-) -> Result<Vec<u8>, ParseError> {
-    let mut scanned = 0usize;
-    loop {
-        let pending = buffer.pending();
-        let mut i = scanned;
-        while i < pending.len() {
-            if pending[i] == b'\n' {
-                if i == 0 || pending[i - 1] != b'\r' {
-                    return Err(ParseError::BadRequest("bare line feed"));
-                }
-                let line = pending[..i - 1].to_vec();
-                buffer.consume(i + 1);
-                return Ok(line);
-            }
-            i += 1;
-        }
-        if pending.len() > most + 1 {
-            return Err(ParseError::BadRequest("chunk line too long"));
-        }
-        scanned = pending.len();
-        if buffer.fill(wire, most + 2, deadline.get())? == 0 {
-            return Err(ParseError::BadRequest("connection closed mid-body"));
-        }
-    }
-}
-
-/// Decodes a chunked body, discarding chunk extensions and trailers.
-fn read_chunked_body<W: Wire>(
-    wire: &mut W,
-    buffer: &mut Buffer,
-    config: &Config,
-    deadline: &mut Deadline,
-) -> Result<Vec<u8>, ParseError> {
-    let mut body: Vec<u8> = Vec::new();
-    loop {
-        let line = read_line(wire, buffer, 1024, deadline)?;
-        let size = parse_chunk_size(&line)?;
-        if size == 0 {
-            break;
-        }
-        let total = match body.len().checked_add(size) {
-            Some(total) => total,
-            None => return Err(ParseError::BodyTooLarge),
-        };
-        if total > config.max_body {
-            return Err(ParseError::BodyTooLarge);
-        }
-        let data = read_exact_body(wire, buffer, size, deadline)?;
-        body.extend_from_slice(&data);
-        let end = read_line(wire, buffer, 0, deadline)?;
-        if !end.is_empty() {
-            return Err(ParseError::BadRequest("chunk longer than its size"));
-        }
-    }
-    // Trailers, which are read and dropped, then the final empty line.
-    let mut trailer_bytes = 0usize;
-    loop {
-        let line = read_line(wire, buffer, config.max_head, deadline)?;
-        if line.is_empty() {
-            break;
-        }
-        trailer_bytes += line.len() + 2;
-        if trailer_bytes > config.max_head {
-            return Err(ParseError::HeadTooLarge);
-        }
-        let text = match std::str::from_utf8(&line) {
-            Ok(text) => text,
-            Err(_) => return Err(ParseError::BadRequest("trailer is not UTF-8")),
-        };
-        match text.split_once(':') {
-            Some((name, value)) => {
-                if !is_token(name) || !is_field_value(value) {
-                    return Err(ParseError::BadRequest("bad trailer"));
+        match reader.advance(buffer, config)? {
+            Step::Ready(request) => return Ok(request),
+            Step::Continue => {
+                if wire.write_all_bytes(CONTINUE).is_err() {
+                    return Err(ParseError::Io);
                 }
             }
-            None => return Err(ParseError::BadRequest("bad trailer")),
+            Step::More(most) => {
+                if buffer.fill(wire, most, deadline.get())? == 0 {
+                    return Err(reader.closed(buffer));
+                }
+            }
         }
     }
-    Ok(body)
 }
+
+pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// Parses `1a;name=value` as 26. Up to 15 hex digits, so it can't overflow.
 #[never_panics]

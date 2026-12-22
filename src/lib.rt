@@ -25,6 +25,7 @@ pub mod app;
 pub mod config;
 pub mod cors;
 pub mod encoding;
+mod events;
 pub mod files;
 pub mod json;
 pub mod method;
@@ -35,7 +36,7 @@ pub mod router;
 pub mod server;
 
 pub use app::App;
-pub use config::Config;
+pub use config::{Config, Engine};
 pub use cors::Cors;
 pub use encoding::{constant_time_eq, http_date, percent_decode, percent_encode};
 pub use json::Value;

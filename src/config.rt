@@ -3,16 +3,35 @@
 
 use std::time::Duration;
 
+/// How the server shares its threads among connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// A few threads, each an epoll loop over many connections. The fastest,
+    /// and an idle connection costs little. A handler runs on its loop's
+    /// thread, so one that blocks holds up that loop's other connections.
+    Events,
+    /// A pool of threads, each serving one connection at a time. For handlers
+    /// that block, on another service or a slow disk.
+    Threads,
+}
+
 #[derive(Clone)]
 pub struct Config {
     /// TCP port on 127.0.0.1. Zero lets the system pick a free one.
     pub port: u16,
-    /// Worker threads, each serving one connection at a time. A kept-alive
-    /// connection holds its worker until it closes or idles out, so this is
-    /// also how many clients can keep connections open at once.
+    pub engine: Engine,
+    /// With `Engine::Events`, how many event loops run, each on a thread. One
+    /// per core is best unless handlers wait on something.
+    pub loops: usize,
+    /// With `Engine::Events`, most connections open at once. Beyond that, a
+    /// new one gets 503 at once.
+    pub max_connections: usize,
+    /// With `Engine::Threads`, how many threads serve connections. A
+    /// kept-alive connection holds its worker until it closes or idles out,
+    /// so this is also how many clients can keep connections open at once.
     pub workers: usize,
-    /// Accepted connections that may wait for a worker. Beyond that, a new
-    /// connection gets 503 at once.
+    /// With `Engine::Threads`, accepted connections that may wait for a
+    /// worker. Beyond that, a new one gets 503 at once.
     pub backlog: usize,
     /// Most bytes in the request line and headers, with the blank line.
     pub max_head: usize,
@@ -44,6 +63,22 @@ impl Config {
 
     pub fn port(mut self, port: u16) -> Config {
         self.port = port;
+        self
+    }
+
+    /// Which engine serves connections.
+    pub fn engine(mut self, engine: Engine) -> Config {
+        self.engine = engine;
+        self
+    }
+
+    pub fn loops(mut self, loops: usize) -> Config {
+        self.loops = if loops == 0 { 1 } else { loops };
+        self
+    }
+
+    pub fn max_connections(mut self, count: usize) -> Config {
+        self.max_connections = if count == 0 { 1 } else { count };
         self
     }
 
@@ -134,6 +169,9 @@ impl Default for Config {
         let workers = if cores * 8 > 256 { cores * 8 } else { 256 };
         Config {
             port: 8080,
+            engine: Engine::Events,
+            loops: if cores > 256 { 256 } else { cores },
+            max_connections: 10_000,
             workers: if workers > 1024 { 1024 } else { workers },
             backlog: 1024,
             max_head: 16 * 1024,

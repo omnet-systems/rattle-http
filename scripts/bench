@@ -6,7 +6,7 @@
 Every server answers GET /plaintext with `Hello, World!` and GET /json with
 `{"message":"Hello, World!"}`, as in the TechEmpower benchmarks. The load
 generator is bench/loadgen.rs. Servers and the load generator run on separate
-CPUs (BENCH_SERVER_CPUS, default 0-5, and BENCH_CLIENT_CPUS, default 6-11),
+CPUs (BENCH_SERVER_CPUS, default 0-3, and BENCH_CLIENT_CPUS, default 4-11),
 and each round visits the servers in a new order to spread out noise. The
 report gives the median of the rounds.
 
@@ -40,8 +40,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/bench"
-SERVER_CPUS = os.environ.get("BENCH_SERVER_CPUS", "0-5")
-CLIENT_CPUS = os.environ.get("BENCH_CLIENT_CPUS", "6-11")
+SERVER_CPUS = os.environ.get("BENCH_SERVER_CPUS", "0-3")
+CLIENT_CPUS = os.environ.get("BENCH_CLIENT_CPUS", "4-11")
 SCRATCH_PACKAGES = Path("/tmp/rattle-bench-pkgs/root")
 
 SCENARIOS = [

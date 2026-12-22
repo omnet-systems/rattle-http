@@ -416,7 +416,7 @@ def main():
         os.symlink(scratch, public / "escape")
         os.environ["STATIC_DIR"] = str(public)
         env = {**os.environ, "RATTLE_HTTP_TOKEN": TOKEN}
-        command = [str(SERVER), "0", "--quiet", "--static", str(public)]
+        command = [str(SERVER), "0", "--quiet", "--static", str(public), *sys.argv[1:]]
         with subprocess.Popen(command, stdout=subprocess.PIPE, env=env) as process:
             try:
                 assert select([process.stdout], [], [], 10)[0], "startup timed out"

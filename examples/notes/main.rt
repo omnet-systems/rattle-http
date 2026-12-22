@@ -17,12 +17,14 @@
 //! - `DELETE /notes/:id`     removes a note (bearer token)
 //! - `GET /static/*path`     files from `--static FOLDER`, if given
 //!
-//! Usage: `server [PORT] [--quiet] [--workers N] [--static FOLDER]`. PORT
-//! defaults to 8080, and 0 picks a free port. The token comes from
+//! Usage: `server [PORT] [--quiet] [--loops N | --workers N] [--static FOLDER]`.
+//! PORT defaults to 8080, and 0 picks a free port. `--loops` sets how many
+//! event loops run, and `--workers` has a pool of that many threads serve
+//! one connection each instead. The token comes from
 //! `RATTLE_HTTP_TOKEN`, or is generated and printed at startup.
 
 use rattle_http::json::{self, Value};
-use rattle_http::{App, Config, Request, Response};
+use rattle_http::{App, Config, Engine, Request, Response};
 use std::sync::{Arc, Mutex};
 
 /// Most notes kept, and most characters in one.
@@ -48,6 +50,7 @@ impl Notes {
 struct Options {
     port: u16,
     quiet: bool,
+    loops: Option<usize>,
     workers: Option<usize>,
     folder: Option<String>,
 }
@@ -56,6 +59,7 @@ fn parse_options() -> Result<Options, String> {
     let mut options = Options {
         port: 8080,
         quiet: false,
+        loops: None,
         workers: None,
         folder: None,
     };
@@ -75,6 +79,11 @@ fn parse_options() -> Result<Options, String> {
                 Some(count) => options.workers = Some(count),
                 None => return Err(String::from("--workers needs a number")),
             }
+        } else if arg == "--loops" {
+            match args.next().and_then(|text: String| text.parse::<usize>().ok()) {
+                Some(count) => options.loops = Some(count),
+                None => return Err(String::from("--loops needs a number")),
+            }
         } else if !port_seen {
             match arg.parse::<u16>() {
                 Ok(port) => options.port = port,
@@ -83,7 +92,7 @@ fn parse_options() -> Result<Options, String> {
             port_seen = true;
         } else {
             return Err(String::from(
-                "usage: server [PORT] [--quiet] [--workers N] [--static FOLDER]",
+                "usage: server [PORT] [--quiet] [--loops N | --workers N] [--static FOLDER]",
             ));
         }
     }
@@ -317,8 +326,11 @@ fn main() {
         eprintln!("write token: {}", token);
     }
     let mut config = Config::default().port(options.port).access_log(!options.quiet);
+    if let Some(loops) = options.loops {
+        config = config.loops(loops);
+    }
     if let Some(workers) = options.workers {
-        config = config.workers(workers);
+        config = config.engine(Engine::Threads).workers(workers);
     }
     let app = app(token, options.folder.as_deref());
     if let Err(error) = app.serve(config) {

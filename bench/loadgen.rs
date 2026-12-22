@@ -1,18 +1,21 @@
-//! A closed-loop HTTP/1.1 load generator with no dependencies.
+//! A closed-loop HTTP/1.1 load generator for Linux with no dependencies.
 //!
-//! Each connection runs on its own thread: it sends `pipeline` requests,
-//! reads that many responses, and repeats. Latency is measured per request
-//! from the write of its batch to the end of its response, into a log-linear
-//! histogram with about 1.6% resolution. Only status 200 counts as success.
+//! A few threads, by default one per CPU that it may use, each drive many
+//! connections with epoll. A connection sends `pipeline` requests, reads that
+//! many responses, and repeats. Latency is measured per request from just
+//! before the write of its batch to when the end of its response was read,
+//! into a log-linear histogram with about 1.6% resolution. Every response is
+//! parsed, and only status 200 counts as success.
 //!
-//! loadgen ADDR PATH [--connections N] [--duration S] [--warmup S]
+//! loadgen ADDR PATH [--connections N] [--duration S] [--warmup S] [--threads T]
 //!                   [--pipeline P] [--close] [--post FILE] [--json]
 //!
 //! With `--close` every request opens its own connection, and the time to
 //! connect is part of its latency.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -93,6 +96,7 @@ struct Options {
     connections: usize,
     duration: Duration,
     warmup: Duration,
+    threads: usize,
     pipeline: usize,
     close: bool,
     body: Option<Vec<u8>>,
@@ -102,7 +106,7 @@ struct Options {
 fn parse_options() -> Options {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: loadgen ADDR PATH [--connections N] [--duration S] [--warmup S] [--pipeline P] [--close] [--post FILE] [--json]");
+        eprintln!("usage: loadgen ADDR PATH [--connections N] [--duration S] [--warmup S] [--threads T] [--pipeline P] [--close] [--post FILE] [--json]");
         std::process::exit(2);
     }
     let mut options = Options {
@@ -111,6 +115,7 @@ fn parse_options() -> Options {
         connections: 16,
         duration: Duration::from_secs(10),
         warmup: Duration::from_secs(2),
+        threads: thread::available_parallelism().map_or(1, |n| n.get()),
         pipeline: 1,
         close: false,
         body: None,
@@ -123,6 +128,7 @@ fn parse_options() -> Options {
             "--connections" => { options.connections = value().parse().unwrap(); i += 1; }
             "--duration" => { options.duration = Duration::from_secs_f64(value().parse().unwrap()); i += 1; }
             "--warmup" => { options.warmup = Duration::from_secs_f64(value().parse().unwrap()); i += 1; }
+            "--threads" => { options.threads = value().parse::<usize>().unwrap().max(1); i += 1; }
             "--pipeline" => { options.pipeline = value().parse::<usize>().unwrap().max(1); i += 1; }
             "--post" => { options.body = Some(std::fs::read(value()).expect("read --post file")); i += 1; }
             "--close" => options.close = true,
@@ -152,78 +158,80 @@ fn build_request(options: &Options) -> Vec<u8> {
     bytes
 }
 
-/// Reads one response, using and refilling `buffer`. Returns its status, or
-/// `None` if the connection failed or closed early.
-/// The status, and whether the server will close the connection after it.
-fn read_response(stream: &mut TcpStream, buffer: &mut Vec<u8>, until_close: bool) -> Option<(u16, bool)> {
-    let mut chunk = [0u8; 65536];
-    // The head.
-    let head_end = loop {
-        if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break position + 4;
-        }
-        let count = stream.read(&mut chunk).ok()?;
-        if count == 0 {
-            return None;
-        }
-        buffer.extend_from_slice(&chunk[..count]);
-    };
-    let head = std::str::from_utf8(&buffer[..head_end]).ok()?.to_ascii_lowercase();
-    let status: u16 = head.split(' ').nth(1)?.parse().ok()?;
+/// What the start of `bytes` holds.
+#[derive(Debug, PartialEq)]
+enum Parsed {
+    More,
+    Bad,
+    /// A whole response: its size, its status, and whether the server closes the connection after it.
+    Response(usize, u16, bool),
+    /// A head without a length, so that the body ends with the connection.
+    UntilClose(u16),
+}
+
+fn find(bytes: &[u8], from: usize, end: &[u8]) -> Option<usize> {
+    bytes.get(from..)?.windows(end.len()).position(|w| w == end).map(|at| from + at)
+}
+
+fn parse_response(bytes: &[u8]) -> Parsed {
     let mut length: Option<usize> = None;
     let mut chunked = false;
-    let closing = head.contains("\r\nconnection: close\r\n");
-    for line in head.split("\r\n") {
-        if let Some(value) = line.strip_prefix("content-length:") {
-            length = value.trim().parse().ok();
-        } else if line.starts_with("transfer-encoding:") && line.contains("chunked") {
-            chunked = true;
+    let mut closing = false;
+    let mut status = 0u16;
+    let mut at = 0usize;
+    // The status line and headers, a line at a time.
+    loop {
+        let Some(feed) = bytes[at..].iter().position(|b| *b == b'\n') else { return Parsed::More };
+        let line = &bytes[at..at + feed + 1];
+        let Some(line) = line.strip_suffix(b"\r\n") else { return Parsed::Bad };
+        let first = at == 0;
+        at += feed + 1;
+        if first {
+            let digits = match line.strip_prefix(b"HTTP/1.1 ").or(line.strip_prefix(b"HTTP/1.0 ")) {
+                Some(rest) if rest.len() >= 3 => &rest[..3],
+                _ => return Parsed::Bad,
+            };
+            match std::str::from_utf8(digits).ok().and_then(|d| d.parse().ok()) {
+                Some(value) => status = value,
+                None => return Parsed::Bad,
+            }
+            continue;
+        }
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|b| *b == b':') else { return Parsed::Bad };
+        let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
+        if name.eq_ignore_ascii_case(b"content-length") {
+            match std::str::from_utf8(value).ok().and_then(|v| v.parse().ok()) {
+                Some(value) => length = Some(value),
+                None => return Parsed::Bad,
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            chunked = value.eq_ignore_ascii_case(b"chunked");
+        } else if name.eq_ignore_ascii_case(b"connection") {
+            closing = value.eq_ignore_ascii_case(b"close");
         }
     }
-    buffer.drain(..head_end);
     if chunked {
         loop {
-            let line_end = loop {
-                if let Some(position) = buffer.windows(2).position(|w| w == b"\r\n") {
-                    break position;
-                }
-                let count = stream.read(&mut chunk).ok()?;
-                if count == 0 { return None; }
-                buffer.extend_from_slice(&chunk[..count]);
-            };
-            let size_text = std::str::from_utf8(&buffer[..line_end]).ok()?;
-            let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
-            let need = line_end + 2 + size + 2;
-            while buffer.len() < need {
-                let count = stream.read(&mut chunk).ok()?;
-                if count == 0 { return None; }
-                buffer.extend_from_slice(&chunk[..count]);
+            let Some(end) = find(bytes, at, b"\r\n") else { return Parsed::More };
+            let size = std::str::from_utf8(&bytes[at..end]).ok().and_then(|line| usize::from_str_radix(line.split(';').next()?.trim(), 16).ok());
+            let Some(size) = size else { return Parsed::Bad };
+            at = end + 2 + size + 2;
+            if bytes.len() < at {
+                return Parsed::More;
             }
-            buffer.drain(..need);
             if size == 0 {
-                return Some((status, closing));
+                return Parsed::Response(at, status, closing);
             }
         }
     }
     match length {
-        Some(length) => {
-            while buffer.len() < length {
-                let count = stream.read(&mut chunk).ok()?;
-                if count == 0 { return None; }
-                buffer.extend_from_slice(&chunk[..count]);
-            }
-            buffer.drain(..length);
-        }
-        None if until_close => {
-            loop {
-                let count = stream.read(&mut chunk).ok()?;
-                if count == 0 { break; }
-            }
-            buffer.clear();
-        }
-        None => {}
+        Some(length) if bytes.len() >= at + length => Parsed::Response(at + length, status, closing),
+        Some(_) => Parsed::More,
+        None => Parsed::UntilClose(status),
     }
-    Some((status, closing))
 }
 
 struct Tally {
@@ -234,73 +242,219 @@ struct Tally {
     connects: u64,
 }
 
-fn run_connection(options: Arc<Options>, request: Arc<Vec<u8>>, measuring: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Tally {
-    let mut tally = Tally { histogram: Histogram::new(), ok: 0, bad_status: 0, failures: 0, connects: 0 };
-    let batch: Vec<u8> = request.repeat(options.pipeline);
-    let mut buffer: Vec<u8> = Vec::with_capacity(65536);
-    let mut stream: Option<TcpStream> = None;
-    while !stop.load(Ordering::Relaxed) {
-        let started = Instant::now();
-        if stream.is_none() {
-            match TcpStream::connect(options.address) {
-                Ok(s) => {
-                    if measuring.load(Ordering::Relaxed) { tally.connects += 1; }
-                    let _ = s.set_nodelay(true);
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                    buffer.clear();
-                    stream = Some(s);
+/// Linux's epoll, from the C library that std links anyway.
+mod epoll {
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    pub struct Event {
+        pub flags: u32,
+        pub token: u64,
+    }
+    unsafe extern "C" {
+        pub fn epoll_create1(flags: i32) -> i32;
+        pub fn epoll_ctl(poll: i32, operation: i32, descriptor: i32, event: *mut Event) -> i32;
+        pub fn epoll_wait(poll: i32, events: *mut Event, count: i32, timeout: i32) -> i32;
+    }
+    pub const IN: u32 = 1;
+    pub const OUT: u32 = 4;
+    pub const GONE: u32 = 0x8 | 0x10 | 0x2000; // ERR, HUP, RDHUP
+    pub const EDGE: u32 = 1 << 31;
+}
+
+struct Connection {
+    stream: Option<TcpStream>,
+    input: Vec<u8>,
+    /// Bytes of the batch written, and responses still to come.
+    sent: usize,
+    expected: usize,
+    started: Instant,
+}
+
+struct Client {
+    options: Arc<Options>,
+    batch: Vec<u8>,
+    poll: OwnedFd,
+    connections: Vec<Connection>,
+    tally: Tally,
+    measuring: Arc<AtomicBool>,
+    chunk: Vec<u8>,
+}
+
+impl Client {
+    fn measuring(&self) -> bool {
+        self.measuring.load(Ordering::Relaxed)
+    }
+
+    /// Starts a batch, on a new connection if there is none.
+    fn send(&mut self, index: usize) {
+        self.connections[index].started = Instant::now();
+        while self.connections[index].stream.is_none() {
+            let connected = TcpStream::connect(self.options.address).and_then(|stream| {
+                stream.set_nodelay(true)?;
+                stream.set_nonblocking(true)?;
+                Ok(stream)
+            });
+            match connected {
+                Ok(stream) => {
+                    let mut event = epoll::Event { flags: epoll::IN | epoll::OUT | 0x2000 | epoll::EDGE, token: index as u64 };
+                    let answer = unsafe { epoll::epoll_ctl(self.poll.as_raw_fd(), 1, stream.as_raw_fd(), &mut event) };
+                    assert!(answer == 0, "epoll_ctl failed");
+                    if self.measuring() { self.tally.connects += 1; }
+                    self.connections[index].stream = Some(stream);
+                    self.connections[index].input.clear();
                 }
                 Err(_) => {
-                    tally.failures += 1;
+                    self.tally.failures += 1;
                     thread::sleep(Duration::from_millis(1));
-                    continue;
                 }
             }
         }
-        let s = stream.as_mut().unwrap();
-        if s.write_all(if options.close { &request } else { &batch }).is_err() {
-            if measuring.load(Ordering::Relaxed) { tally.failures += 1; }
-            stream = None;
-            continue;
-        }
-        let expected = if options.close { 1 } else { options.pipeline };
-        let mut broken = false;
-        for _ in 0..expected {
-            match read_response(s, &mut buffer, options.close) {
-                Some((status, closing)) => {
-                    if measuring.load(Ordering::Relaxed) {
-                        tally.histogram.record(started.elapsed().as_nanos() as u64);
-                        if status == 200 { tally.ok += 1; } else { tally.bad_status += 1; }
-                    }
-                    if closing {
-                        // Requests pipelined after this one are lost; resend.
-                        broken = true;
-                        break;
-                    }
-                }
-                None => {
-                    if measuring.load(Ordering::Relaxed) { tally.failures += 1; }
-                    broken = true;
-                    break;
-                }
+        let connection = &mut self.connections[index];
+        connection.sent = 0;
+        connection.expected = self.options.pipeline;
+        self.write(index);
+    }
+
+    fn write(&mut self, index: usize) {
+        let connection = &mut self.connections[index];
+        while connection.sent < self.batch.len() {
+            let Some(stream) = connection.stream.as_mut() else { return };
+            match stream.write(&self.batch[connection.sent..]) {
+                Ok(count) => connection.sent += count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                // Reading finds out what happened, and may find a response first.
+                Err(_) => return,
             }
-        }
-        if broken || options.close {
-            stream = None;
         }
     }
-    tally
+
+    fn fail(&mut self, index: usize) {
+        if self.measuring() { self.tally.failures += 1; }
+        self.connections[index].stream = None;
+        self.send(index);
+    }
+
+    fn record(&mut self, index: usize, status: u16) {
+        if self.measuring() {
+            self.tally.histogram.record(self.connections[index].started.elapsed().as_nanos() as u64);
+            if status == 200 { self.tally.ok += 1; } else { self.tally.bad_status += 1; }
+        }
+    }
+
+    fn ready(&mut self, index: usize, flags: u32) {
+        if self.connections[index].sent < self.batch.len() {
+            self.write(index);
+        }
+        if flags & (epoll::IN | epoll::GONE) == 0 {
+            return;
+        }
+        loop {
+            let connection = &mut self.connections[index];
+            let Some(stream) = connection.stream.as_mut() else { return };
+            let count = match stream.read(&mut self.chunk) {
+                Ok(count) => count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return self.fail(index),
+            };
+            connection.input.extend_from_slice(&self.chunk[..count]);
+            let mut used = 0usize;
+            while self.connections[index].expected > 0 {
+                match parse_response(&self.connections[index].input[used..]) {
+                    Parsed::More => break,
+                    Parsed::Bad => return self.fail(index),
+                    Parsed::Response(size, status, closing) => {
+                        used += size;
+                        self.record(index, status);
+                        self.connections[index].expected -= 1;
+                        if closing {
+                            // Requests pipelined after this one are lost; send new ones.
+                            self.connections[index].stream = None;
+                            return self.send(index);
+                        }
+                    }
+                    Parsed::UntilClose(status) => {
+                        if count > 0 { break; }
+                        self.record(index, status);
+                        self.connections[index].stream = None;
+                        return self.send(index);
+                    }
+                }
+            }
+            self.connections[index].input.drain(..used);
+            if count == 0 {
+                return self.fail(index);
+            }
+            if self.connections[index].expected == 0 {
+                if self.options.close {
+                    self.connections[index].stream = None;
+                }
+                return self.send(index);
+            }
+            // A short read took everything, and more will be another event, unless the end is already known.
+            if count < self.chunk.len() && flags & epoll::GONE == 0 {
+                return;
+            }
+        }
+    }
+
+    fn run(mut self, stop: Arc<AtomicBool>) -> Tally {
+        let mut events = vec![epoll::Event { flags: 0, token: 0 }; 256];
+        for index in 0..self.connections.len() {
+            self.send(index);
+        }
+        let mut checked = Instant::now();
+        while !stop.load(Ordering::Relaxed) {
+            let count = unsafe { epoll::epoll_wait(self.poll.as_raw_fd(), events.as_mut_ptr(), 256, 100) };
+            for i in 0..count.max(0) as usize {
+                let event = events[i];
+                self.ready(event.token as usize, event.flags);
+            }
+            if checked.elapsed() > Duration::from_secs(1) {
+                checked = Instant::now();
+                for index in 0..self.connections.len() {
+                    if self.connections[index].started.elapsed() > Duration::from_secs(5) {
+                        self.fail(index);
+                    }
+                }
+            }
+        }
+        self.tally
+    }
+}
+
+fn client(options: &Arc<Options>, request: &[u8], connections: usize, measuring: &Arc<AtomicBool>) -> Client {
+    let poll = unsafe { epoll::epoll_create1(0o2000000) };
+    assert!(poll >= 0, "epoll_create1 failed");
+    let connection = || Connection { stream: None, input: Vec::with_capacity(65536), sent: 0, expected: 0, started: Instant::now() };
+    Client {
+        options: options.clone(),
+        batch: request.repeat(options.pipeline),
+        poll: unsafe { OwnedFd::from_raw_fd(poll) },
+        connections: (0..connections).map(|_| connection()).collect(),
+        tally: Tally { histogram: Histogram::new(), ok: 0, bad_status: 0, failures: 0, connects: 0 },
+        measuring: measuring.clone(),
+        chunk: vec![0u8; 65536],
+    }
 }
 
 fn main() {
-    let options = Arc::new(parse_options());
-    let request = Arc::new(build_request(&options));
+    let mut options = parse_options();
+    if options.close {
+        options.pipeline = 1;
+    }
+    let options = Arc::new(options);
+    let request = build_request(&options);
     let measuring = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
-    for _ in 0..options.connections {
-        let (o, r, m, s) = (options.clone(), request.clone(), measuring.clone(), stop.clone());
-        handles.push(thread::Builder::new().stack_size(256 * 1024).spawn(move || run_connection(o, r, m, s)).unwrap());
+    let threads = options.threads.min(options.connections).max(1);
+    for index in 0..threads {
+        let share = options.connections / threads + usize::from(index < options.connections % threads);
+        let client = client(&options, &request, share, &measuring);
+        let stop = stop.clone();
+        handles.push(thread::spawn(move || client.run(stop)));
     }
     thread::sleep(options.warmup);
     measuring.store(true, Ordering::SeqCst);
@@ -355,5 +509,20 @@ mod tests {
         for v in 1..=1000u64 { h.record(v * 1000); }
         let p50 = h.quantile(0.5);
         assert!((490_000..=520_000).contains(&p50), "{}", p50);
+    }
+
+    #[test]
+    fn parses_responses() {
+        let whole = b"HTTP/1.1 200 OK\r\ncontent-LENGTH: 2\r\nConnection: close\r\n\r\nhi";
+        assert_eq!(parse_response(whole), Parsed::Response(whole.len(), 200, true));
+        let chunked = b"HTTP/1.1 404 No\r\nTransfer-Encoding: chunked\r\n\r\n2;a=b\r\nhi\r\n0\r\n\r\n";
+        assert_eq!(parse_response(chunked), Parsed::Response(chunked.len(), 404, false));
+        for bytes in [&whole[..], &chunked[..]] {
+            for size in 0..bytes.len() {
+                assert_eq!(parse_response(&bytes[..size]), Parsed::More, "{size}");
+            }
+        }
+        assert_eq!(parse_response(b"HTTP/1.0 200 OK\r\nA: b\r\n\r\nrest"), Parsed::UntilClose(200));
+        assert_eq!(parse_response(b"HTTP/1.1 200 OK\nA: b\n\n"), Parsed::Bad);
     }
 }

@@ -260,7 +260,8 @@ for name in "${order[@]}"; do
   mapfile -t words < <(crate_words "$name" other)
   mapfile -t depth < <(depth_words "$name")
 
-  if ! fresh "$work/$name.rti" "${sources[@]}" "${inputs[@]}"; then
+  # The bodies come last, so if they are missing or old, an earlier run stopped halfway.
+  if ! fresh "$work/$name.rti" "${sources[@]}" "${inputs[@]}" || ! fresh "$work/$name.rtb" "$work/$name.rti"; then
     say "$name: interface and bodies"
     rattle interface "${words[@]}" --threads 1 --output "$work/$name.rti" "${source_interfaces[@]}" \
       --codegen-output "$work/$name.rtc" "${crate_root[$name]}"

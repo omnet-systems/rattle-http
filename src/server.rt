@@ -1,5 +1,6 @@
-//! The server: one thread accepts connections on 127.0.0.1 and queues them,
-//! and a fixed pool of workers serves them, each one connection at a time.
+//! The server, on 127.0.0.1. `Engine::Events` runs the loops in `events`.
+//! `Engine::Threads`, here, has one thread accept connections and queue
+//! them, and a fixed pool of workers serve them, each one at a time.
 //!
 //! Every resource is bounded: the workers, the queue, the bytes of each
 //! request and the time each may take. When the queue is full a new
@@ -8,10 +9,12 @@
 //! so that others get a turn.
 
 use super::app::App;
-use super::config::Config;
+use super::config::{Config, Engine};
 use super::encoding::http_date;
+use super::events::{self, Mailbox};
 use super::method::Method;
 use super::parse::{Buffer, ParseError, TcpWire, read_request};
+use super::request::Request;
 use super::response::{Frame, Response};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -21,15 +24,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-struct Shared {
+pub(crate) struct Shared {
     app: App,
-    config: Config,
+    pub(crate) config: Config,
+    /// Each event loop's, with `Engine::Events`.
+    pub(crate) loops: Vec<Mailbox>,
     queue: Mutex<VecDeque<(TcpStream, SocketAddr)>>,
     ready: Condvar,
     queued: AtomicUsize,
     /// Workers waiting for a connection.
     idle: AtomicUsize,
-    stopping: AtomicBool,
+    pub(crate) stopping: AtomicBool,
     /// Seconds since the Unix epoch, kept current by the clock thread, so that
     /// a worker reads one atomic per request rather than the system clock.
     second: AtomicU64,
@@ -59,8 +64,14 @@ impl Running {
     /// waits for them.
     pub fn shutdown(mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
-        // Wake the acceptor, which is blocked in `accept`.
-        let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
+        if self.shared.config.engine == Engine::Events {
+            for mailbox in self.shared.loops.iter() {
+                mailbox.ring();
+            }
+        } else {
+            // Wake the acceptor, which is blocked in `accept`.
+            let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
+        }
         if let Some(acceptor) = self.acceptor.take() {
             let _ = acceptor.join();
         }
@@ -71,10 +82,16 @@ pub fn start(app: App, config: Config) -> std::io::Result<Running> {
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
     let listener = TcpListener::bind(address)?;
     let address = listener.local_addr()?;
-    let workers = if config.workers == 0 { 1 } else { config.workers };
+    let events = config.engine == Engine::Events;
+    let workers = match if events { config.loops } else { config.workers } {
+        0 => 1,
+        count => count,
+    };
+    let (loops, bells) = if events { events::mailboxes(workers)? } else { (Vec::new(), Vec::new()) };
     let shared = Arc::new(Shared {
         app,
         config,
+        loops,
         queue: Mutex::new(VecDeque::new()),
         ready: Condvar::new(),
         queued: AtomicUsize::new(0),
@@ -82,14 +99,26 @@ pub fn start(app: App, config: Config) -> std::io::Result<Running> {
         stopping: AtomicBool::new(false),
         second: AtomicU64::new(unix_second()),
     });
-    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(workers);
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(workers + 1);
+    if events {
+        let mut loops = events::start(&shared, listener, bells)?;
+        let ticking = shared.clone();
+        loops.push(thread::spawn(move || tick(&ticking)));
+        let acceptor = thread::spawn(move || {
+            for handle in loops {
+                let _ = handle.join();
+            }
+        });
+        return Ok(Running {
+            address,
+            shared,
+            acceptor: Some(acceptor),
+        });
+    }
     let mut i = 0usize;
     while i < workers {
         let shared = shared.clone();
-        let ids = Ids {
-            next: i as u64 + 1,
-            step: workers as u64,
-        };
+        let ids = Ids::of(i, workers);
         handles.push(thread::spawn(move || work(&shared, ids)));
         i += 1;
     }
@@ -114,7 +143,7 @@ pub fn start(app: App, config: Config) -> std::io::Result<Running> {
     })
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         // A worker never panics while holding the lock, and a panic aborts
@@ -156,7 +185,7 @@ fn accept_loop(shared: &Shared, listener: &TcpListener) {
 }
 
 /// Tells a client the server is busy, without waiting on it.
-fn refuse(mut stream: TcpStream) {
+pub(crate) fn refuse(mut stream: TcpStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
     let response = Response::error(503, "the server is busy").with_header("Retry-After", "1");
     let _ = stream.write_all(&response.encode(true));
@@ -167,12 +196,20 @@ fn refuse(mut stream: TcpStream) {
 /// `w + 1`, `w + 1 + n`, `w + 1 + 2n` and so on. Ids from one worker differ
 /// by multiples of `n`, and ids from different workers differ modulo `n`, so
 /// no two are equal, and no core has to wait on another's cache line for one.
-struct Ids {
+pub(crate) struct Ids {
     next: u64,
     step: u64,
 }
 
 impl Ids {
+    /// The ids of worker `index` of `count`.
+    pub(crate) fn of(index: usize, count: usize) -> Ids {
+        Ids {
+            next: index as u64 + 1,
+            step: count as u64,
+        }
+    }
+
     fn take(&mut self) -> u64 {
         let id = self.next;
         // Wrapping needs 2^64 requests, which no run reaches.
@@ -210,20 +247,20 @@ fn work(shared: &Shared, mut ids: Ids) {
 }
 
 /// The `Date` header, formatted at most once a second per worker.
-struct Clock {
+pub(crate) struct Clock {
     second: u64,
     text: String,
 }
 
 impl Clock {
-    fn new() -> Clock {
+    pub(crate) fn new() -> Clock {
         Clock {
             second: u64::MAX,
             text: String::new(),
         }
     }
 
-    fn now(&mut self, shared: &Shared) -> &str {
+    pub(crate) fn now(&mut self, shared: &Shared) -> &str {
         let second = shared.second.load(Ordering::Relaxed);
         if second != self.second {
             self.second = second;
@@ -275,79 +312,97 @@ fn serve_connection(shared: &Shared, stream: TcpStream, peer: SocketAddr, clock:
         let mut request = match read_request(&mut wire, &mut buffer, config, idle) {
             Ok(request) => request,
             Err(error) => {
-                match error.response() {
-                    Some(response) => {
-                        if config.access_log {
-                            eprintln!("- {} refused: {:?} -> {}", peer, error, response.status);
-                        }
-                        // After any replies to earlier pipelined requests.
-                        let frame = Frame {
-                            include_body: true,
-                            keep_alive: false,
-                            announce_keep_alive: false,
-                            date: clock.now(shared),
-                            request_id: 0,
-                        };
-                        response.encode_into(&mut wire.pending, &frame);
-                        let bytes = std::mem::take(&mut wire.pending);
-                        close_after(wire.stream, &bytes, error);
-                    }
-                    None => {
-                        let _ = wire.flush();
-                    }
+                // After any replies to earlier pipelined requests.
+                if answer_error(shared, error, peer, clock, &mut wire.pending) {
+                    let bytes = std::mem::take(&mut wire.pending);
+                    close_after(wire.stream, &bytes, error);
+                } else {
+                    let _ = wire.flush();
                 }
                 return;
             }
         };
         served += 1;
-        let started = if config.access_log { Some(Instant::now()) } else { None };
-        request.peer = Some(peer);
-        request.id = ids.take();
-
-        let response = match request.header("host") {
-            Some(host) if !config.host_allowed(host) => Response::error(421, "this server does not answer for that host"),
-            _ => shared.app.dispatch(&mut request),
-        };
-
-        let keep_alive = request.wants_keep_alive()
-            && served < config.max_requests_per_connection
-            && !shared.stopping.load(Ordering::Relaxed)
-            && !others_waiting(shared)
-            && response.status != 421;
-        let frame = Frame {
-            include_body: request.method != Method::Head,
-            keep_alive,
-            announce_keep_alive: request.minor_version == 0,
-            date: clock.now(shared),
-            request_id: request.id,
-        };
+        let last = served >= config.max_requests_per_connection || others_waiting(shared);
+        let keep_alive = answer(shared, &mut request, peer, last, clock, ids, &mut wire.pending);
         // Held back until the next read has to wait, so that replies to
         // pipelined requests leave together.
-        response.encode_into(&mut wire.pending, &frame);
         let written = if !keep_alive || wire.pending.len() >= 64 * 1024 {
             wire.flush()
         } else {
             Ok(())
         };
-        if config.access_log {
-            eprintln!(
-                "{} {} {} {} -> {} {}B {}us",
-                request.id,
-                peer,
-                request.method.as_str(),
-                request.path,
-                response.status,
-                response.body.len(),
-                match started {
-                    Some(started) => started.elapsed().as_micros(),
-                    None => 0,
-                }
-            );
-        }
         if written.is_err() || !keep_alive {
             let _ = wire.stream.shutdown(Shutdown::Write);
             return;
         }
+    }
+}
+
+/// Runs the app on a request and appends the reply to `out`. Returns whether
+/// the connection stays open, which it doesn't after its `last` request.
+pub(crate) fn answer(
+    shared: &Shared,
+    request: &mut Request,
+    peer: SocketAddr,
+    last: bool,
+    clock: &mut Clock,
+    ids: &mut Ids,
+    out: &mut Vec<u8>,
+) -> bool {
+    let config = &shared.config;
+    let started = if config.access_log { Some(Instant::now()) } else { None };
+    request.peer = Some(peer);
+    request.id = ids.take();
+
+    let response = match request.header("host") {
+        Some(host) if !config.host_allowed(host) => Response::error(421, "this server does not answer for that host"),
+        _ => shared.app.dispatch(request),
+    };
+
+    let keep_alive =
+        !last && request.wants_keep_alive() && !shared.stopping.load(Ordering::Relaxed) && response.status != 421;
+    let frame = Frame {
+        include_body: request.method != Method::Head,
+        keep_alive,
+        announce_keep_alive: request.minor_version == 0,
+        date: clock.now(shared),
+        request_id: request.id,
+    };
+    response.encode_into(out, &frame);
+    if let Some(started) = started {
+        eprintln!(
+            "{} {} {} {} -> {} {}B {}us",
+            request.id,
+            peer,
+            request.method.as_str(),
+            request.path,
+            response.status,
+            response.body.len(),
+            started.elapsed().as_micros()
+        );
+    }
+    keep_alive
+}
+
+/// Appends the reply to a request that couldn't be read, if it gets one.
+pub(crate) fn answer_error(shared: &Shared, error: ParseError, peer: SocketAddr, clock: &mut Clock, out: &mut Vec<u8>) -> bool {
+    match error.response() {
+        Some(response) => {
+            if shared.config.access_log {
+                eprintln!("- {} refused: {:?} -> {}", peer, error, response.status);
+            }
+            let frame = Frame {
+                include_body: true,
+                keep_alive: false,
+                announce_keep_alive: false,
+                date: clock.now(shared),
+                request_id: 0,
+            };
+            response.encode_into(out, &frame);
+            true
+        }
+        None => false,
     }
 }
 
@@ -388,7 +443,6 @@ fn close_after(mut stream: TcpStream, bytes: &[u8], error: ParseError) {
 
 #[cfg(test)]
 mod tests {
-    use crate::request::Request;
     use super::*;
 
     fn exchange(address: SocketAddr, raw: &[u8]) -> String {
@@ -409,10 +463,11 @@ mod tests {
         app
     }
 
-    #[test]
-    fn serves_then_shuts_down() {
+    fn serves_then_shuts_down(engine: Engine) {
         let config = Config::default()
             .port(0)
+            .engine(engine)
+            .loops(2)
             .workers(2)
             .access_log(false)
             .idle_timeout(Duration::from_millis(200));
@@ -428,9 +483,76 @@ mod tests {
     }
 
     #[test]
+    fn events_serve_then_shut_down() {
+        serves_then_shuts_down(Engine::Events);
+    }
+
+    #[test]
+    fn threads_serve_then_shut_down() {
+        serves_then_shuts_down(Engine::Threads);
+    }
+
+    #[test]
+    fn events_bound_connections_and_time() {
+        let config = Config::default()
+            .port(0)
+            .loops(2)
+            .max_connections(2)
+            .access_log(false)
+            .request_timeout(Duration::from_millis(400))
+            .idle_timeout(Duration::from_millis(400));
+        let running = app().bind(config).ok().unwrap();
+        let address = running.local_addr();
+        // One connection stops in the middle of a request, and one says nothing.
+        let mut slow = TcpStream::connect(address).ok().unwrap();
+        slow.write_all(b"GET /x HTTP/1.1\r\n").ok().unwrap();
+        let mut silent = TcpStream::connect(address).ok().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let refused = exchange(address, b"");
+        assert!(refused.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        let mut text = String::new();
+        let _ = slow.read_to_string(&mut text);
+        assert!(text.starts_with("HTTP/1.1 408 Request Timeout\r\n"));
+        text.clear();
+        let _ = silent.read_to_string(&mut text);
+        assert!(text.is_empty());
+        // Both made room.
+        let reply = exchange(address, b"GET /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        running.shutdown();
+    }
+
+    #[test]
+    fn events_wait_for_slow_readers() {
+        let mut app = App::new();
+        app.get("/big", |_request: &Request| Response::text(200, &"x".repeat(1_000_000)));
+        let running = app.bind(Config::default().port(0).loops(1).access_log(false)).ok().unwrap();
+        let mut slow = TcpStream::connect(running.local_addr()).ok().unwrap();
+        // Twelve replies of a megabyte, more than the sockets hold, asked for at once.
+        let mut raw: Vec<u8> = Vec::new();
+        for _ in 0..12 {
+            raw.extend_from_slice(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        }
+        raw.extend_from_slice(b"GET /none HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        slow.write_all(&raw).ok().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        // The loop still serves others meanwhile.
+        let reply = exchange(running.local_addr(), b"GET /none HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        let mut bytes: Vec<u8> = Vec::new();
+        assert!(slow.read_to_end(&mut bytes).is_ok());
+        assert!(bytes.iter().filter(|byte: &&u8| **byte == b'x').count() >= 12_000_000);
+        let text = String::from_utf8(bytes).ok().unwrap();
+        assert!(text.matches("HTTP/1.1 200 OK\r\n").count() == 12);
+        assert!(text.contains("HTTP/1.1 404 Not Found\r\n"));
+        running.shutdown();
+    }
+
+    #[test]
     fn refuses_when_the_queue_is_full() {
         let config = Config::default()
             .port(0)
+            .engine(Engine::Threads)
             .workers(1)
             .backlog(1)
             .access_log(false)
