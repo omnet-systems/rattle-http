@@ -133,6 +133,6 @@ What isn't proved: that the parser follows RFC 9112, that the router picks the r
 
 No TLS, HTTP/2, WebSockets, compression or response streaming. Bodies are held in memory, up to 1 MiB by default. Each connection holds a worker thread, 256 by default, so many idle connections can crowd out new ones until they time out.
 
-The thread per connection is deliberate. Rattle's library has epoll, but as raw system calls whose contracts each caller must prove, and with no supported way to get a socket's file descriptor. Blocking sockets, threads and locks are the part of the library that the dialect's own tests exercise and that a proved build can use without handwritten proofs. An event loop can come once the library offers one.
+An epoll event loop is in progress. Rattle's sockets give their descriptors through `AsRawFd`, and its epoll wrappers are safe to call, so a loop on them can be proved without `unsafe` code.
 
 [MIT](LICENSE) · [OMNET Systems](https://github.com/omnet-systems) · [Rattle Migrate](https://github.com/omnet-systems/rattle-migrate)

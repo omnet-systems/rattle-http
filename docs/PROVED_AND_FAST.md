@@ -105,7 +105,7 @@ These are requests per second, on an Intel Core 7 150U laptop. The servers ran o
 
 ## Where it is weak
 
-- **Tail latency under many connections.** At 64 and 256 connections, p99 latency is 1.7 to 1.9 times hyper's. Each connection holds a thread, because Rattle's epoll is raw system calls whose contracts every caller must prove, and the library gives no supported way to get a socket's descriptor. An event loop can come once the library offers one.
+- **Tail latency under many connections.** At 64 and 256 connections, p99 latency is 1.7 to 1.9 times hyper's. Each connection holds a thread. An epoll event loop is in progress: Rattle's sockets give their descriptors through `AsRawFd`, and its epoll wrappers are safe to call.
 - **Missing features.** There's no TLS, HTTP/2 or response streaming.
 - **Correctness isn't proved.** The proofs cover safety, not conformance to RFC 9112; for that, the tests are the evidence.
 - **Research only.** Rattle is a research preview, and so is this server. [SECURITY.md](../SECURITY.md) lists what is and isn't defended.
