@@ -1,0 +1,123 @@
+//! A list of header fields in one string, so that a request with twenty
+//! headers takes two allocations rather than forty.
+
+/// Names and values, in order.
+#[derive(Clone, Debug, Default)]
+pub struct Fields {
+    text: String,
+    spans: Vec<Span>,
+}
+
+/// Where a field lies in `text`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Span {
+    pub(crate) name: (usize, usize),
+    pub(crate) value: (usize, usize),
+}
+
+impl Fields {
+    pub fn new() -> Fields {
+        Fields {
+            text: String::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    /// Fields that lie in `text`. A range that isn't in it reads as an empty
+    /// string.
+    #[never_panics]
+    pub(crate) fn within(text: String, spans: Vec<Span>) -> Fields {
+        Fields { text, spans }
+    }
+
+    /// Adds a field at the end.
+    pub fn push(&mut self, name: &str, value: &str) {
+        let start = self.text.len();
+        self.text.push_str(name);
+        let middle = self.text.len();
+        self.text.push_str(value);
+        self.spans.push(Span {
+            name: (start, middle),
+            value: (middle, self.text.len()),
+        });
+    }
+
+    /// Removes every field of that name, in any case.
+    pub fn remove(&mut self, name: &str) {
+        let text = &self.text;
+        self.spans
+            .retain(|span: &Span| !piece(text, span.name).eq_ignore_ascii_case(name));
+    }
+
+    #[never_panics]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// The name and value at a position, or empty strings past the end.
+    #[never_panics]
+    pub fn at(&self, index: usize) -> (&str, &str) {
+        match self.spans.get(index) {
+            Some(span) => (piece(&self.text, span.name), piece(&self.text, span.value)),
+            None => ("", ""),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.spans
+            .iter()
+            .map(|span: &Span| (piece(&self.text, span.name), piece(&self.text, span.value)))
+    }
+
+    /// The first value of that name, in any case.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        for span in self.spans.iter() {
+            // The length alone rules most out, without a look at the text.
+            if span.name.1.wrapping_sub(span.name.0) == name.len()
+                && piece(&self.text, span.name).eq_ignore_ascii_case(name)
+            {
+                return Some(piece(&self.text, span.value));
+            }
+        }
+        None
+    }
+}
+
+#[never_panics]
+fn piece(text: &str, range: (usize, usize)) -> &str {
+    match text.get(range.0..range.1) {
+        Some(piece) => piece,
+        None => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_fields_in_order() {
+        let spans = vec![
+            Span { name: (0, 4), value: (6, 7) },
+            Span { name: (9, 14), value: (17, 18) },
+            // Nonsense ranges read as nothing.
+            Span { name: (5, 2), value: (0, 999) },
+        ];
+        let mut fields = Fields::within(String::from("host: a\r\nx-one:  b \r\n"), spans);
+        assert!(fields.at(2) == ("", ""));
+        fields.remove("");
+        fields.push("x-one", "c");
+        fields.push("Empty", "");
+        let all: Vec<(&str, &str)> = fields.iter().collect();
+        assert!(all == vec![("host", "a"), ("x-one", "b"), ("x-one", "c"), ("Empty", "")]);
+        assert!(fields.get("X-ONE") == Some("b"));
+        assert!(fields.get("empty") == Some(""));
+        assert!(fields.get("x-on") == None);
+        fields.remove("X-One");
+        assert!(fields.len() == 2 && fields.at(1) == ("Empty", "") && fields.at(2) == ("", ""));
+    }
+}

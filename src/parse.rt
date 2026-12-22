@@ -8,6 +8,7 @@
 
 use super::config::Config;
 use super::encoding::{all_field_bytes, all_token_bytes, find_byte, hex_value, is_field_value, is_host_byte, is_token};
+use super::fields::{Fields, Span};
 use super::method::Method;
 use super::request::Request;
 use super::response::Response;
@@ -124,7 +125,7 @@ pub struct Head {
     pub path: String,
     pub query: String,
     pub minor_version: u8,
-    pub headers: Vec<(String, String)>,
+    pub headers: Fields,
     pub framing: Framing,
     pub expects_continue: bool,
 }
@@ -749,15 +750,15 @@ enum Known {
     Other,
 }
 
-/// Which header a lowercase name is. Lengths differ, so one length test
+/// Which header a name is, in any case. Lengths differ, so one length test
 /// leaves one comparison.
 #[never_panics]
-fn known(name: &str) -> Known {
+fn known(name: &[u8]) -> Known {
     match name.len() {
-        4 if name == "host" => Known::Host,
-        6 if name == "expect" => Known::Expect,
-        14 if name == "content-length" => Known::ContentLength,
-        17 if name == "transfer-encoding" => Known::TransferEncoding,
+        4 if name.eq_ignore_ascii_case(b"host") => Known::Host,
+        6 if name.eq_ignore_ascii_case(b"expect") => Known::Expect,
+        14 if name.eq_ignore_ascii_case(b"content-length") => Known::ContentLength,
+        17 if name.eq_ignore_ascii_case(b"transfer-encoding") => Known::TransferEncoding,
         _ => Known::Other,
     }
 }
@@ -814,10 +815,6 @@ fn is_clean(bytes: &[u8]) -> bool {
 /// of `find_byte` and `trim_range` let the prover see.
 #[never_panics]
 pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(_) => return Err(ParseError::BadRequest("request head is not UTF-8")),
-    };
     let clean = is_clean(bytes);
 
     // The request line: method SP target SP version, then CR LF.
@@ -875,13 +872,11 @@ pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
     if fragment {
         return Err(ParseError::BadRequest("target has a fragment"));
     }
-    let (path, query) = if question < second_space {
-        (text_of(text, target_start, question)?, text_of(text, question + 1, second_space)?)
-    } else {
-        (text_of(text, target_start, second_space)?, String::new())
-    };
 
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(8);
+    // The headers stay together in one copy of the head, with the names put in
+    // lowercase, and `spans` says where each lies.
+    let mut copy: Vec<u8> = bytes.to_vec();
+    let mut spans: Vec<Span> = Vec::with_capacity(16);
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut repeated_encoding = false;
@@ -901,7 +896,7 @@ pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
             // The blank line.
             break;
         }
-        if headers.len() >= config.max_headers {
+        if spans.len() >= config.max_headers {
             return Err(ParseError::HeadTooLarge);
         }
         // The name runs to the first colon. This refuses folded lines and
@@ -918,9 +913,7 @@ pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
         }
         let (value_start, value_end) = trim_range(bytes, colon + 1, end);
         let value = &bytes[value_start..value_end];
-        let mut name = text_of(text, start, colon)?;
-        name.make_ascii_lowercase();
-        match known(&name) {
+        match known(&bytes[start..colon]) {
             Known::Host => {
                 if has_host || !is_host(value) {
                     return Err(ParseError::BadRequest("invalid Host"));
@@ -955,7 +948,13 @@ pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
             }
             Known::Other => {}
         }
-        headers.push((name, text_of(text, value_start, value_end)?));
+        if let Some(name) = copy.get_mut(start..colon) {
+            name.make_ascii_lowercase();
+        }
+        spans.push(Span {
+            name: (start, colon),
+            value: (value_start, value_end),
+        });
         start = feed + 1;
     }
 
@@ -989,6 +988,17 @@ pub fn parse_head(bytes: &[u8], config: &Config) -> Result<Head, ParseError> {
             }
         }
     };
+    // Lowercase letters don't change whether it is UTF-8.
+    let text = match String::from_utf8(copy) {
+        Ok(text) => text,
+        Err(_) => return Err(ParseError::BadRequest("request head is not UTF-8")),
+    };
+    let (path, query) = if question < second_space {
+        (text_of(&text, target_start, question)?, text_of(&text, question + 1, second_space)?)
+    } else {
+        (text_of(&text, target_start, second_space)?, String::new())
+    };
+    let headers = Fields::within(text, spans);
     Ok(Head {
         method,
         path,

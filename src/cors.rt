@@ -125,7 +125,7 @@ impl Cors {
         let value = self.allow_origin_value(origin);
         response.set_header("Access-Control-Allow-Origin", &value);
         if value != "*" {
-            response.headers.push((String::from("Vary"), String::from("Origin")));
+            response.headers.push("Vary", "Origin");
         }
         if self.credentials && !self.any_origin {
             response.set_header("Access-Control-Allow-Credentials", "true");

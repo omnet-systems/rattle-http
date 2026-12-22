@@ -1,6 +1,7 @@
 //! A parsed request, as a handler sees it.
 
 use super::encoding::{constant_time_eq, parse_pairs};
+use super::fields::Fields;
 use super::json::{self, Value};
 use super::method::Method;
 use super::response::Response;
@@ -15,7 +16,7 @@ pub struct Request {
     /// 0 for HTTP/1.0 and 1 for HTTP/1.1.
     pub minor_version: u8,
     /// Header names in lowercase, with values trimmed, in the order sent.
-    pub headers: Vec<(String, String)>,
+    pub headers: Fields,
     /// The body, with any chunked framing removed.
     pub body: Vec<u8>,
     /// Decoded route parameters, such as `id` for `/notes/:id`.
@@ -41,7 +42,7 @@ impl Request {
             path,
             query,
             minor_version: 1,
-            headers: Vec::new(),
+            headers: Fields::new(),
             body: Vec::new(),
             params: Vec::new(),
             peer: None,
@@ -52,8 +53,7 @@ impl Request {
 
     /// Adds a header, for tests and tools.
     pub fn with_header(mut self, name: &str, value: &str) -> Request {
-        self.headers
-            .push((name.to_ascii_lowercase(), String::from(value.trim())));
+        self.headers.push(&name.to_ascii_lowercase(), value.trim());
         self
     }
 
@@ -65,12 +65,7 @@ impl Request {
 
     /// The first header of that name, in any case.
     pub fn header(&self, name: &str) -> Option<&str> {
-        for (key, value) in self.headers.iter() {
-            if key.eq_ignore_ascii_case(name) {
-                return Some(value.as_str());
-            }
-        }
-        None
+        self.headers.get(name)
     }
 
     /// Every header of that name, in order.
@@ -78,7 +73,7 @@ impl Request {
         let mut values: Vec<&str> = Vec::new();
         for (key, value) in self.headers.iter() {
             if key.eq_ignore_ascii_case(name) {
-                values.push(value.as_str());
+                values.push(value);
             }
         }
         values

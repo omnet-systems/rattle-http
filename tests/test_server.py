@@ -7,6 +7,7 @@ one server on an OS-assigned loopback port.
 import json
 import os
 import random
+import resource
 import socket
 import subprocess
 import sys
@@ -402,7 +403,96 @@ def survives_garbage(c):
     assert c.request("GET", "/health").status == 200
 
 
+@test
+def any_split_gives_the_same_replies(c):
+    # Pipelined requests of every framing, cut at random places with pauses,
+    # so that the server sees each partial state.
+    errors = []
+
+    def client(seed):
+        rng = random.Random(seed)
+        try:
+            expected, data = [], b""
+            for i in range(30):
+                body = bytes(rng.choices(b"abc \n", k=rng.choice([0, 1, 5, 300, 20000])))
+                want = {"length": len(body), "body": body.decode()}
+                head = b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n"
+                kind = rng.randrange(3)
+                if kind == 0:
+                    data += f"\r\nGET /hello/s{seed}-{i} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
+                    expected.append({"hello": f"s{seed}-{i}"})
+                    continue
+                if kind == 1:
+                    data += head + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+                else:
+                    data += head + b"Transfer-Encoding: chunked\r\n\r\n"
+                    at = 0
+                    while at < len(body):
+                        piece = body[at : at + rng.randint(1, 9000)]
+                        data += f"{len(piece):x};n=v\r\n".encode() + piece + b"\r\n"
+                        at += len(piece)
+                    data += b"0\r\nX-T: 1\r\n\r\n"
+                expected.append(want)
+            with c.connect() as s, s.makefile("rb") as stream:
+                def send():
+                    at = 0
+                    while at < len(data):
+                        size = rng.choice([1, 2, 7, 100, 5000, 40000])
+                        s.sendall(data[at : at + size])
+                        at += size
+                        if rng.random() < 0.3:
+                            time.sleep(rng.random() * 0.003)
+                    # The last replies still come after the client's side ends.
+                    s.shutdown(socket.SHUT_WR)
+
+                sender = threading.Thread(target=send)
+                sender.start()
+                for want in expected:
+                    got = read_reply(stream).json()
+                    assert all(got[key] == value for key, value in want.items()), (want, got)
+                assert stream.read() == b""
+                sender.join()
+        except Exception as error:  # noqa: BLE001
+            errors.append(repr(error)[:300])
+
+    threads = [threading.Thread(target=client, args=(n,)) for n in range(24)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors[:3]
+
+
+@test
+def large_uploads(c):
+    body = b"x" * (1024 * 1024)
+    assert c.request("POST", "/echo", body, {"Content-Type": "text/plain"}).json()["length"] == len(body)
+    reply, closed = c.closed_after(b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048577\r\n\r\n" + body)
+    assert reply.status == 413 and closed
+
+
+@test
+def many_idle_connections(c):
+    if "--workers" in sys.argv:
+        return  # Each would hold a thread.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    count = min(2000, soft - 100)
+    idle = [c.connect() for _ in range(count)]
+    started = time.monotonic()
+    for _ in range(20):
+        assert c.request("GET", "/health").status == 200
+    assert time.monotonic() - started < 1
+    for s in idle[:: count // 20]:
+        s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        with s.makefile("rb") as stream:
+            assert read_reply(stream).status == 200
+    for s in idle:
+        s.close()
+
+
 def main():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(8192, hard), hard))
     if not SERVER.exists():
         sys.exit("build/server is missing; run scripts/build first")
     with tempfile.TemporaryDirectory() as scratch:

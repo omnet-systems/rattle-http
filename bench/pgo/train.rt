@@ -98,7 +98,7 @@ fn in_process(app: &App, rounds: usize) {
 
 /// The server on loopback, with keep-alive and pipelined clients, for `seconds`.
 fn over_sockets(seconds: u64) {
-    let config = Config::default().port(0).workers(4).access_log(false);
+    let config = Config::default().port(0).loops(2).access_log(false);
     let running = match app().bind(config) {
         Ok(running) => running,
         Err(error) => {
@@ -120,20 +120,22 @@ fn over_sockets(seconds: u64) {
                 };
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                // A batch of pipelined requests on one kept-alive connection.
+                // On one kept-alive connection, half the clients pipeline their
+                // requests, and half wait for each reply.
+                let size = if client % 2 == 0 { 16 } else { 1 };
                 let mut batch: Vec<u8> = Vec::new();
                 let mut k = 0usize;
-                while k < 16 {
-                    batch.extend_from_slice(REQUESTS[(client + k) % 4]);
+                while k < size {
+                    batch.extend_from_slice(REQUESTS[(client / 2 + k) % 4]);
                     k += 1;
                 }
                 let mut sent = 0usize;
-                while sent < 50 && Instant::now() < deadline {
+                while sent < 800 / size && Instant::now() < deadline {
                     if stream.write_all(&batch).is_err() {
                         break;
                     }
                     let mut seen = 0usize;
-                    while seen < 16 {
+                    while seen < size {
                         match stream.read(&mut reply) {
                             Ok(0) | Err(_) => break,
                             Ok(count) => seen += count_replies(&reply[..count]),
