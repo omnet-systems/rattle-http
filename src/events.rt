@@ -6,29 +6,37 @@
 //! fewest. From then on a connection belongs to one loop, so serving it takes
 //! no lock.
 //!
-//! Readiness is level-triggered: a loop reads once from each ready
-//! connection, answers all the whole requests that it then holds and writes
-//! the replies together. More input wakes it again, after every other ready
-//! connection had its turn.
+//! In its turn, a connection is read from once, all the whole requests that it
+//! then holds are answered, and the replies are written together. Readiness is
+//! edge-triggered: the kernel says once that input came, not again while some
+//! is left. So `unread` keeps that there may be more, and such a connection
+//! gets another turn once the others had theirs. A read that fills less than
+//! its room took everything.
 //!
 //! Every resource is bounded. A connection is closed when it idles, takes too
 //! long to send a request or doesn't take its replies, and the loop reads no
 //! more from it while more than `HELD` bytes of replies wait.
 
-use super::parse::{Buffer, CONTINUE, ParseError, Reader, Step};
+use super::parse::{Buffer, CONTINUE, ParseError, READ_SIZE, Reader, Step};
 use super::server::{Clock, Ids, Shared, answer, answer_error, lock, refuse};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::linux;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const READABLE: u32 = 1;
 const WRITABLE: u32 = 4;
+/// The client closed its side, or the connection failed (`EPOLLERR`,
+/// `EPOLLHUP` and `EPOLLRDHUP`). Reading tells which, after what came before.
+const ENDED: u32 = 0x8 | 0x10 | 0x2000;
+const EDGE_TRIGGERED: u32 = 1 << 31;
+/// What a connection is watched for, all its life.
+const WATCHED: u32 = READABLE | WRITABLE | 0x2000 | EDGE_TRIGGERED;
 /// Wakes one of the loops that wait on the listener rather than all.
 const EXCLUSIVE: u32 = 1 << 28;
 
@@ -42,8 +50,6 @@ const LISTENER: usize = 0;
 const BELL: usize = 1;
 const FIRST: usize = 2;
 
-/// Most connections accepted before serving the others.
-const ACCEPTS: usize = 16;
 /// Bytes of replies after which they are written, even with more requests to
 /// answer.
 const HELD: usize = 64 * 1024;
@@ -60,9 +66,18 @@ pub(crate) struct Mailbox {
     bell: UnixStream,
     /// The loop's connections, with those still in `accepted`.
     connections: AtomicUsize,
+    /// Whether the loop stopped listening until the next tick.
+    paused: AtomicBool,
 }
 
 impl Mailbox {
+    /// Wakes the loop to look at the time, if it has anything to time out.
+    pub(crate) fn tick(&self) {
+        if self.connections.load(Ordering::Relaxed) > 0 || self.paused.load(Ordering::Relaxed) {
+            self.ring();
+        }
+    }
+
     pub(crate) fn ring(&self) {
         // If the pipe is full, the loop will wake anyway.
         let _ = (&self.bell).write(&[1]);
@@ -81,6 +96,7 @@ pub(crate) fn mailboxes(count: usize) -> io::Result<(Vec<Mailbox>, Vec<UnixStrea
             accepted: Mutex::new(Vec::new()),
             bell,
             connections: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
         });
         bells.push(heard);
     }
@@ -90,6 +106,8 @@ pub(crate) fn mailboxes(count: usize) -> io::Result<(Vec<Mailbox>, Vec<UnixStrea
 /// Starts a loop for each mailbox.
 pub(crate) fn start(shared: &Arc<Shared>, listener: TcpListener, bells: Vec<UnixStream>) -> io::Result<Vec<JoinHandle<()>>> {
     listener.set_nonblocking(true)?;
+    // Accepted sockets inherit this from the listener, which saves a call for each.
+    check(linux::setsockopt_nodelay(listener.as_raw_fd().cast_unsigned(), 6, 1, Some(&[1, 0, 0, 0]), 4))?;
     let listener = Arc::new(listener);
     // Make every loop before starting any, so that a failure leaves none running.
     let mut loops: Vec<Loop> = Vec::with_capacity(bells.len());
@@ -127,26 +145,15 @@ impl Poll {
         ))
     }
 
-    fn change(&self, descriptor: i32, flags: u32, token: usize) -> io::Result<()> {
-        check(linux::epoll_ctl_mod(
-            self.descriptor,
-            3,
-            descriptor.cast_unsigned(),
-            Some(&event(flags, token as u64)),
-        ))
-    }
-
     fn remove(&self, descriptor: i32) {
         let _ = linux::epoll_ctl_del(self.descriptor, 2, descriptor.cast_unsigned());
     }
 
-    /// Waits for events, at most `EVENTS`, and returns how many came. No
-    /// timeout means forever.
-    fn wait(&self, events: &mut [u8; EVENTS * EVENT], timeout_ms: Option<u32>) -> usize {
-        let timeout = match timeout_ms {
-            Some(timeout) => timeout & 0x7fff_ffff,
-            None => u32::MAX,
-        };
+    /// Waits for events, at most `EVENTS`, and returns how many came, or with
+    /// `poll` only looks for them. It never sets a timeout, which would cost
+    /// the kernel a timer each time; the clock thread rings the bell instead.
+    fn wait(&self, events: &mut [u8; EVENTS * EVENT], poll: bool) -> usize {
+        let timeout = if poll { 0 } else { u32::MAX };
         let answer = linux::epoll_wait(self.descriptor, events, 256, timeout);
         // An interrupted wait found nothing.
         if answer < 0 {
@@ -174,6 +181,25 @@ fn check(answer: isize) -> io::Result<()> {
     Ok(())
 }
 
+/// Doesn't wait, whatever the socket's own mode, so accepted sockets need no
+/// call to change it.
+const DONT_WAIT: u32 = 0x40;
+const NO_SIGNAL: u32 = 0x4000;
+
+/// Reads what has arrived.
+fn receive(stream: &TcpStream, room: &mut [u8]) -> io::Result<usize> {
+    let answer = linux::recvfrom_no_address(stream.as_raw_fd().cast_unsigned(), room, DONT_WAIT, 0);
+    check(answer)?;
+    Ok(answer.cast_unsigned())
+}
+
+/// Writes what the socket has room for.
+fn send(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    let answer = linux::sendto(stream.as_raw_fd().cast_unsigned(), bytes, DONT_WAIT | NO_SIGNAL, None, 0);
+    check(answer)?;
+    Ok(answer.cast_unsigned())
+}
+
 #[never_panics]
 fn event(flags: u32, token: u64) -> [u8; 12] {
     let [a, b, c, d] = flags.to_le_bytes();
@@ -199,16 +225,21 @@ struct Connection {
     stream: TcpStream,
     peer: SocketAddr,
     phase: Phase,
-    /// What epoll watches for.
-    watched: u32,
+    /// Whether epoll knows of it.
+    watched: bool,
+    /// Whether there may be input to read.
+    unread: bool,
+    /// Whether epoll said that the client's side ended, so that only a read
+    /// of nothing is the last.
+    ended: bool,
     reader: Reader,
     /// Input not yet used. Between requests it has no storage.
     buffer: Buffer,
-    /// Most bytes that the reader wants next.
-    most: usize,
     /// Replies that the socket didn't take, of which `sent` bytes are gone.
     out: Vec<u8>,
     sent: usize,
+    /// Whether they wait for the socket to have room.
+    blocked: bool,
     served: usize,
     /// Whether part of a request came.
     midway: bool,
@@ -235,6 +266,8 @@ struct Loop {
     /// Slots freed in this batch of events, which may hold more events for
     /// their old connections, so they aren't used again until it ends.
     freed: Vec<usize>,
+    /// Connections that need another turn with no new event.
+    again: Vec<usize>,
     open: usize,
     clock: Clock,
     ids: Ids,
@@ -274,6 +307,7 @@ impl Loop {
             slots: Vec::new(),
             free: Vec::new(),
             freed: Vec::new(),
+            again: Vec::new(),
             open: 0,
             clock: Clock::new(),
             ids,
@@ -296,11 +330,10 @@ impl Loop {
         let mut events = [0u8; EVENTS * EVENT];
         let mut swept = 0u64;
         loop {
-            // With nothing to time out, sleep until something happens.
-            let timeout = if self.open > 0 || !self.listening { Some(SWEEP_MS as u32) } else { None };
-            let count = self.poll.wait(&mut events, timeout);
+            let again = std::mem::take(&mut self.again);
+            let count = self.poll.wait(&mut events, !again.is_empty());
             let now = self.time();
-            // With connections open, a wait takes at most `SWEEP_MS`. If more
+            // With connections open, a wait takes about `SWEEP_MS` at most. If more
             // time went by, a handler held them all up, or the machine slept,
             // so that isn't counted against them.
             let lost = now.saturating_sub(self.now).saturating_sub(2 * SWEEP_MS);
@@ -318,12 +351,18 @@ impl Loop {
                 let at = i * EVENT;
                 // Tokens fit in 32 bits, as there are fewer connections than descriptors.
                 let token = u32::from_le_bytes([events[at + 4], events[at + 5], events[at + 6], events[at + 7]]) as usize;
+                let flags = u32::from_le_bytes([events[at], events[at + 1], events[at + 2], events[at + 3]]);
                 i += 1;
                 match token {
                     LISTENER => accepting = true,
                     BELL => self.answer_bell(),
-                    _ => self.turn(token - FIRST),
+                    _ => self.turn(token - FIRST, flags),
                 }
+            }
+            for slot in again {
+                // If it closed and another took its slot, that one gets a turn
+                // for nothing.
+                self.turn(slot, 0);
             }
             // After the others, which came first.
             if accepting {
@@ -347,39 +386,30 @@ impl Loop {
 
     // --- New connections -------------------------------------------------
 
+    /// Accepts one connection. If more wait, the listener is an event again,
+    /// for this loop or another.
     fn accept(&mut self) {
-        let mut tries = 0usize;
-        while tries < ACCEPTS && !self.shared.stopping.load(Ordering::Relaxed) {
-            tries += 1;
-            match self.listener.accept() {
-                Ok((stream, peer)) => {
-                    // Bound to loopback, so another peer should not happen; drop it anyway.
-                    if peer.ip().is_loopback() {
-                        self.place(stream, peer);
-                    }
-                }
-                Err(error) => match error.kind() {
-                    ErrorKind::WouldBlock => return,
-                    ErrorKind::ConnectionAborted => {}
-                    _ => {
-                        // Out of descriptors, say. Stop listening until the
-                        // next sweep rather than spin.
-                        eprintln!("accept failed: {}", error);
-                        self.poll.remove(self.listener.as_raw_fd());
-                        self.listening = false;
-                        return;
-                    }
-                },
+        if self.shared.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        match self.listener.accept() {
+            // Bound to loopback, so another peer should not happen; drop it anyway.
+            Ok((stream, peer)) if peer.ip().is_loopback() => self.place(stream, peer),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::ConnectionAborted => {}
+            Err(error) => {
+                // Out of descriptors, say. Stop listening until the next
+                // sweep rather than spin.
+                eprintln!("accept failed: {}", error);
+                self.poll.remove(self.listener.as_raw_fd());
+                self.listening = false;
+                self.shared.loops[self.index].paused.store(true, Ordering::Relaxed);
             }
         }
     }
 
     /// Gives a new connection to the loop with the fewest, or refuses it.
     fn place(&mut self, stream: TcpStream, peer: SocketAddr) {
-        if stream.set_nonblocking(true).is_err() {
-            return;
-        }
-        let _ = stream.set_nodelay(true);
         let mut total = 0usize;
         let mut least = self.index;
         let mut fewest = self.shared.loops[self.index].connections.load(Ordering::Relaxed);
@@ -430,26 +460,26 @@ impl Loop {
                 self.slots.len() - 1
             }
         };
-        if self.poll.add(stream.as_raw_fd(), READABLE, slot + FIRST).is_err() {
-            self.free.push(slot);
-            self.shared.loops[self.index].connections.fetch_sub(1, Ordering::Relaxed);
-            return;
-        }
         self.open += 1;
         self.slots[slot] = Some(Box::new(Connection {
             stream,
             peer,
             phase: Phase::Serving,
-            watched: READABLE,
+            watched: false,
+            unread: true,
+            ended: false,
             reader: Reader::new(),
             buffer: Buffer::new(),
-            most: self.shared.config.max_head,
             out: Vec::new(),
             sent: 0,
+            blocked: false,
             served: 0,
             midway: false,
             deadline: self.now + self.request_ms,
         }));
+        // The request has often arrived by now, and with `Connection: close`
+        // epoll then never needs to know of this connection.
+        self.turn(slot, 0);
     }
 
     /// Closes the connection that was in `slot`.
@@ -463,8 +493,8 @@ impl Loop {
 
     // --- Serving -----------------------------------------------------------
 
-    /// Serves a connection that is ready for what it watches.
-    fn turn(&mut self, slot: usize) {
+    /// Gives a connection its turn, after the events in `flags`.
+    fn turn(&mut self, slot: usize, flags: u32) {
         let mut connection = match self.slots.get_mut(slot) {
             Some(place) => match place.take() {
                 Some(connection) => connection,
@@ -473,39 +503,62 @@ impl Loop {
             },
             None => return,
         };
-        if self.serve(slot, &mut connection) == Verdict::Keep {
-            self.slots[slot] = Some(connection);
-        } else {
-            self.close(slot, connection);
+        connection.ended |= flags & ENDED != 0;
+        connection.unread |= flags & (READABLE | ENDED) != 0;
+        let mut verdict = self.serve(&mut connection);
+        if verdict == Verdict::Keep && !connection.watched {
+            // Adding it reports what is ready by now, so nothing is missed.
+            connection.watched = true;
+            if self.poll.add(connection.stream.as_raw_fd(), WATCHED, slot + FIRST).is_err() {
+                verdict = Verdict::Close;
+            }
         }
+        if verdict == Verdict::Close {
+            self.close(slot, connection);
+            return;
+        }
+        // While replies wait for room, that comes first, and is an event.
+        if connection.unread && connection.out.is_empty() {
+            self.again.push(slot);
+        }
+        self.slots[slot] = Some(connection);
     }
 
-    fn serve(&mut self, slot: usize, connection: &mut Connection) -> Verdict {
-        if let Phase::Draining(dropped) = connection.phase {
-            return drain(connection, dropped);
-        }
+    fn serve(&mut self, connection: &mut Connection) -> Verdict {
         if !connection.out.is_empty() {
-            // The socket has room again for replies that waited.
-            let verdict = self.write(slot, connection);
+            // The socket may have room again for replies that waited.
+            let verdict = self.write(connection);
             if verdict == Verdict::Close || !connection.out.is_empty() || connection.phase != Phase::Serving {
                 return verdict;
             }
             // Then for the requests that waited behind them.
-            return self.respond(slot, connection);
+            let verdict = self.respond(connection);
+            if verdict == Verdict::Close || !connection.out.is_empty() {
+                return verdict;
+            }
+        }
+        if !connection.unread {
+            return Verdict::Keep;
+        }
+        if let Phase::Draining(dropped) = connection.phase {
+            return drain(connection, dropped);
         }
 
         if !connection.buffer.has_storage() {
             std::mem::swap(&mut connection.buffer, &mut self.spare_buffer);
         }
-        let stream = &mut connection.stream;
-        let verdict = match connection.buffer.receive(connection.most, |room: &mut [u8]| stream.read(room)) {
+        let stream = &connection.stream;
+        let verdict = match connection.buffer.receive(READ_SIZE, |room: &mut [u8]| receive(stream, room)) {
             Ok(0) => {
+                connection.unread = false;
                 let error = connection.reader.closed(&connection.buffer);
-                self.reject(slot, connection, error)
+                self.reject(connection, error)
             }
-            Ok(_) => self.respond(slot, connection),
-            Err(error) if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::Interrupted => Verdict::Keep,
-            Err(_) => Verdict::Close,
+            Ok(count) => {
+                connection.unread = count == READ_SIZE || connection.ended;
+                self.respond(connection)
+            }
+            Err(error) => settle(connection, &error),
         };
         if connection.buffer.is_empty() && !self.spare_buffer.has_storage() {
             std::mem::swap(&mut connection.buffer, &mut self.spare_buffer);
@@ -514,7 +567,7 @@ impl Loop {
     }
 
     /// Answers every whole request in the buffer, and writes the replies.
-    fn respond(&mut self, slot: usize, connection: &mut Connection) -> Verdict {
+    fn respond(&mut self, connection: &mut Connection) -> Verdict {
         std::mem::swap(&mut connection.out, &mut self.spare_out);
         let served = connection.served;
         loop {
@@ -536,7 +589,7 @@ impl Loop {
                         break;
                     }
                     if connection.out.len() >= HELD {
-                        let verdict = self.write(slot, connection);
+                        let verdict = self.write(connection);
                         if verdict == Verdict::Close || !connection.out.is_empty() {
                             return verdict;
                         }
@@ -544,11 +597,8 @@ impl Loop {
                     }
                 }
                 Ok(Step::Continue) => connection.out.extend_from_slice(CONTINUE),
-                Ok(Step::More(most)) => {
-                    connection.most = most;
-                    break;
-                }
-                Err(error) => return self.reject(slot, connection, error),
+                Ok(Step::More(_)) => break,
+                Err(error) => return self.reject(connection, error),
             }
         }
         if connection.phase == Phase::Serving {
@@ -560,21 +610,21 @@ impl Loop {
             }
             connection.midway = midway;
         }
-        self.write(slot, connection)
+        self.write(connection)
     }
 
     /// Refuses a request that can't be read, after any earlier replies.
-    fn reject(&mut self, slot: usize, connection: &mut Connection, error: ParseError) -> Verdict {
+    fn reject(&mut self, connection: &mut Connection, error: ParseError) -> Verdict {
         let refused = answer_error(&self.shared, error, connection.peer, &mut self.clock, &mut connection.out);
         connection.phase = if refused && error != ParseError::Timeout { Phase::Refusing } else { Phase::Finishing };
-        self.write(slot, connection)
+        self.write(connection)
     }
 
     /// Writes what the socket takes of the replies, and settles what comes
     /// next.
-    fn write(&mut self, slot: usize, connection: &mut Connection) -> Verdict {
+    fn write(&mut self, connection: &mut Connection) -> Verdict {
         while connection.sent < connection.out.len() {
-            match connection.stream.write(&connection.out[connection.sent..]) {
+            match send(&connection.stream, &connection.out[connection.sent..]) {
                 Ok(0) => return Verdict::Close,
                 Ok(count) => {
                     connection.sent += count;
@@ -585,15 +635,17 @@ impl Loop {
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    if connection.watched != WRITABLE {
+                    if !connection.blocked {
+                        connection.blocked = true;
                         connection.deadline = self.now + self.write_ms;
                     }
-                    return self.watch(slot, connection, WRITABLE);
+                    return Verdict::Keep;
                 }
                 Err(_) => return Verdict::Close,
             }
         }
         connection.sent = 0;
+        connection.blocked = false;
         connection.out.clear();
         // Give the storage back, unless a large reply grew it.
         if self.spare_out.capacity() == 0 && connection.out.capacity() <= 4 * HELD {
@@ -609,18 +661,10 @@ impl Loop {
                 }
                 connection.phase = Phase::Draining(0);
                 connection.deadline = self.now + DRAIN_MS;
+                // What came before the refusal may still be there.
+                connection.unread = true;
             }
             Phase::Finishing | Phase::Draining(_) => return Verdict::Close,
-        }
-        self.watch(slot, connection, READABLE)
-    }
-
-    fn watch(&mut self, slot: usize, connection: &mut Connection, flags: u32) -> Verdict {
-        if connection.watched != flags {
-            if self.poll.change(connection.stream.as_raw_fd(), flags, slot + FIRST).is_err() {
-                return Verdict::Close;
-            }
-            connection.watched = flags;
         }
         Verdict::Keep
     }
@@ -636,6 +680,7 @@ impl Loop {
             self.listening = false;
         } else if !stopping && !self.listening {
             self.listening = self.poll.add(self.listener.as_raw_fd(), READABLE | EXCLUSIVE, LISTENER).is_ok();
+            self.shared.loops[self.index].paused.store(!self.listening, Ordering::Relaxed);
         }
         let mut slot = 0usize;
         while slot < self.slots.len() {
@@ -650,7 +695,7 @@ impl Loop {
                 if let Some(mut connection) = self.slots[slot].take() {
                     // A request that came in part gets an answer.
                     if connection.phase == Phase::Serving && connection.midway && connection.out.is_empty() {
-                        let _ = self.reject(slot, &mut connection, ParseError::Timeout);
+                        let _ = self.reject(&mut connection, ParseError::Timeout);
                     }
                     self.close(slot, connection);
                 }
@@ -660,17 +705,29 @@ impl Loop {
     }
 }
 
+/// What a failed read means.
+fn settle(connection: &mut Connection, error: &io::Error) -> Verdict {
+    match error.kind() {
+        ErrorKind::WouldBlock => {
+            connection.unread = false;
+            Verdict::Keep
+        }
+        // Still unread, so it gets another turn.
+        ErrorKind::Interrupted => Verdict::Keep,
+        _ => Verdict::Close,
+    }
+}
+
 /// Reads and drops what a refused client still sends.
 fn drain(connection: &mut Connection, dropped: usize) -> Verdict {
     let mut sink = [0u8; 4096];
-    match connection.stream.read(&mut sink) {
+    match receive(&connection.stream, &mut sink) {
         Ok(0) => Verdict::Close,
         Ok(count) if dropped + count < DRAINED => {
             connection.phase = Phase::Draining(dropped + count);
             Verdict::Keep
         }
         Ok(_) => Verdict::Close,
-        Err(error) if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::Interrupted => Verdict::Keep,
-        Err(_) => Verdict::Close,
+        Err(error) => settle(connection, &error),
     }
 }

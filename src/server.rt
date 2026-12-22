@@ -287,6 +287,9 @@ fn tick(shared: &Shared) {
             Err(_) => Duration::from_secs(0),
         };
         shared.second.store(now.as_secs(), Ordering::Relaxed);
+        for mailbox in shared.loops.iter() {
+            mailbox.tick();
+        }
         let into = now.subsec_nanos() as u64;
         let rest = 1_000_000_000u64.saturating_sub(into);
         // At most 100 ms, so that shutting down doesn't wait on it.

@@ -140,7 +140,7 @@ pub struct Buffer {
 }
 
 /// Most bytes read at once, and the room an idle buffer keeps.
-const READ_SIZE: usize = 16 * 1024;
+pub const READ_SIZE: usize = 16 * 1024;
 
 impl Buffer {
     pub fn new() -> Buffer {
