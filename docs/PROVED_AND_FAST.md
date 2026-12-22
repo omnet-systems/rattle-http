@@ -1,6 +1,6 @@
 # Proved and fast: an HTTP server in Rattle
 
-rattle-http is an HTTP/1.1 server written in the Rust dialect of [Rattle](https://github.com/anthropics/rattle). Rattle proves it has no undefined behavior, and it proves the request parser never panics. On a laptop benchmark it is ahead of hyper, axum and Go's `net/http` in every scenario we ran, ahead of nginx with one connection and with pipelining, and within 7% of it elsewhere. This note covers what is proved, how we wrote code that is both provable and fast, and where the server is still weak.
+rattle-http is an HTTP/1.1 server written in the Rust dialect of [Rattle](https://github.com/anthropics/rattle). Rattle proves it has no undefined behavior, and it proves the request parser never panics. On a laptop benchmark with 2 server CPUs it answers more requests than nginx, hyper, axum and Go's `net/http` in every scenario we ran, and with 4 in five of seven. This note covers what is proved, how we wrote code that is both provable and fast, and where the server is still weak.
 
 ## Why a panic matters
 
@@ -13,7 +13,7 @@ So we asked Rattle for two things:
 
 `scripts/prove` drives Rattle's pipeline through logic, contracts, theorem, typing and verdict. It produces `build/proved-server`, compiled at `-O3 --whole-program` with profile guidance. It uses no axioms.
 
-**Are the proofs real?** As a check, we added a deliberately false `#[never_panics]` contract, and the prover refused it.
+**Are the proofs real?** As a check, we added a deliberately false `#[never_panics]` contract, and the prover refused it. We also told `epoll_wait` that its buffer held 257 events where it holds 256, a mistake that lets the kernel write past the end, and the build failed.
 
 **Did proving find anything?** It found two edge cases that tests had missed:
 - `find_byte` could overflow computing `from + 16` for a `from` near `usize::MAX`.
@@ -84,28 +84,47 @@ The extra guard is never true for a valid request. It gives the prover a linear 
 
 `text.get(from..to)` is provably panic-free, and its check costs a compare or two. Writing small helpers like `text_of` and `push_run` with it kept every slice in the parser and JSON writer inside the proof, at no measurable cost.
 
+## An event loop, proved
+
+The server runs one epoll loop per core, in [`src/events.rt`](../src/events.rt). Rattle's `std::os::linux` has a safe function for each system call, whose contract says what the call asks of its buffers, and the sockets give their descriptors through `AsRawFd`. The prover checks every call against its contract with no proof by hand. One line is `unsafe`: it closes the epoll descriptor, which `std` has no owner for.
+
+What made the loop fast:
+
+- **Edge-triggered events.** In the level-triggered mode, `epoll_wait` checks each connection that it reported once more on the next call. Switching nearly halved p99 latency, from 266 to 152 µs with 64 connections, at a cost of about 1% in throughput. In exchange, the loop has to remember which connections may have unread input.
+- **No timeouts on waits.** The clock thread wakes the loops ten times a second, if they have connections, so waits need no kernel timer.
+- **Serving a new connection at once.** Its request has often arrived by the time it's accepted. With `Connection: close`, epoll then never hears of the connection. That gave 15 to 19% more new connections per second.
+- **One parser, two engines.** The parser is a state machine that takes bytes as they come, so the event loop and the thread pool share it, and its proofs and tests.
+- **Headers in one block.** A request keeps one copy of its head and the position of each header, not two strings for each.
+
 ## Then make the compiler work harder
 
 - **`-O3 --whole-program`** lets Rattle inline across the crate and the standard library. That alone was worth about 40% on a browser-like request.
 - **Profile-guided optimization**, using Rattle's own counting patch. [`bench/pgo/train.rt`](../bench/pgo/train.rt) runs typical requests, and the profile is written in two rounds, hot calls and then block counts. That added about 12%.
-- **Do less per request.** The `Date` header is formatted once a second by a clock thread, request IDs come from per-worker counters, and status lines and default headers are static strings.
+- **Do less per request.** The `Date` header is formatted once a second by a clock thread, request IDs come from a counter in each loop, and status lines and default headers are static strings.
 
-Measured in-process, a browser-like request went from 3.5 µs to 0.67 µs.
+Measured in-process, a browser-like request went from 3.5 µs to 0.58 µs. Over a socket, about four fifths of the server's time per request is now the kernel's, in three system calls.
 
 ## Results
 
-These are requests per second, on an Intel Core 7 150U laptop. The servers ran on CPUs 0–5 and the load generator on 6–11. Each number is the median of 3 rounds. The full report is [bench/results/2026-12-21-2030.md](../bench/results/2026-12-21-2030.md).
+These are requests per second, on an Intel Core 7 150U laptop, with the servers on 2 CPUs and the load generator on the other 10. Each number is the median of 5 rounds. The reports for [2](../bench/results/2026-12-22-1124.md) and [4](../bench/results/2026-12-22-1141.md) server CPUs have the rest.
 
 | Scenario | rattle-http | nginx | hyper | axum | Go |
 |---|---:|---:|---:|---:|---:|
-| plaintext, 1 connection | **84,880** | 65,659 | 68,645 | 66,904 | 45,079 |
-| plaintext, 64 connections | 326,534 | **341,454** | 289,437 | 277,729 | 243,638 |
-| json, 64 connections | 319,435 | **341,158** | 283,987 | 274,036 | 230,195 |
-| plaintext, pipelined ×16 | **824,375** | 698,144 | 732,126 | 24,746 | 349,688 |
+| plaintext, 1 connection | **117,643** | 114,068 | 115,187 | 105,396 | 71,630 |
+| plaintext, 16 connections | **437,297** | 349,415 | 399,812 | 355,869 | 178,917 |
+| plaintext, 64 connections | **466,971** | 387,325 | 413,305 | 368,042 | 181,211 |
+| plaintext, 256 connections | **439,620** | 384,916 | 395,657 | 347,062 | 166,149 |
+| json, 64 connections | **437,730** | 368,416 | 382,450 | 336,926 | 168,551 |
+| plaintext, 64 connections, pipelined ×16 | **2,250,487** | 473,353 | 557,090 | 24,796 | 199,216 |
+| plaintext, a new connection each | **147,688** | 95,938 | 90,367 | 90,098 | 65,025 |
+
+**Check who the limit is.** Our first published benchmark had rattle-http about level with nginx. It was wrong: the load generator ran a thread per connection, and from 16 connections up it was the bottleneck, while a server's threads could sit 40% idle. We rewrote it on epoll, and the differences between servers appeared.
 
 ## Where it is weak
 
-- **Tail latency under many connections.** At 64 and 256 connections, p99 latency is 1.7 to 1.9 times hyper's. Each connection holds a thread. An epoll event loop is in progress: Rattle's sockets give their descriptors through `AsRawFd`, and its epoll wrappers are safe to call.
+- **One connection.** With 4 server CPUs, hyper and nginx are about 3% ahead, and with 2 all three are within 3% of each other.
+- **Handlers that block.** A handler runs on its loop's thread, so one that waits holds up that loop's other connections. `Engine::Threads` gives each connection a thread instead, and is slower.
+- **One machine.** Everything here was measured over loopback on one laptop.
 - **Missing features.** There's no TLS, HTTP/2 or response streaming.
 - **Correctness isn't proved.** The proofs cover safety, not conformance to RFC 9112; for that, the tests are the evidence.
 - **Research only.** Rattle is a research preview, and so is this server. [SECURITY.md](../SECURITY.md) lists what is and isn't defended.

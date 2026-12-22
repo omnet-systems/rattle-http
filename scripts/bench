@@ -260,9 +260,9 @@ def stop_on_sigterm():
 def main():
     stop_on_sigterm()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--duration", type=float, default=8)
-    parser.add_argument("--warmup", type=float, default=2)
+    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--duration", type=float, default=3)
+    parser.add_argument("--warmup", type=float, default=0.5)
     parser.add_argument("--only", default="")
     parser.add_argument("--quick", action="store_true", help="one round of 3 s runs")
     args = parser.parse_args()
@@ -308,7 +308,7 @@ def main():
         "kernel": platform.release(),
         "server_cpus": SERVER_CPUS,
         "client_cpus": CLIENT_CPUS,
-        "load_before": os.getloadavg(),
+        "load_after": os.getloadavg(),
         "rounds": args.rounds,
         "duration_s": args.duration,
         "warmup_s": args.warmup,
@@ -334,7 +334,7 @@ def render(raw):
     lines.append(f"Machine: {machine['cpu']}, Linux {machine['kernel']}. Servers on CPUs "
                  f"{machine['server_cpus']}, load generator on {machine['client_cpus']}. Median of "
                  f"{machine['rounds']} rounds of {machine['duration_s']:g} s after {machine['warmup_s']:g} s "
-                 f"of warmup. Load average at the end: {', '.join(f'{x:.1f}' for x in machine['load_before'])}.")
+                 f"of warmup. Load average at the end: {', '.join(f'{x:.1f}' for x in machine["load_after"])}.")
     lines.append("")
     lines.append("Requests per second (higher is better):")
     lines.append("")

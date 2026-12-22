@@ -242,7 +242,7 @@ struct Tally {
     connects: u64,
 }
 
-/// Linux's epoll, from the C library that std links anyway.
+/// Linux's epoll and sockets, from the C library that std links anyway.
 mod epoll {
     #[repr(C, packed)]
     #[derive(Clone, Copy)]
@@ -250,9 +250,19 @@ mod epoll {
         pub flags: u32,
         pub token: u64,
     }
+    /// `sockaddr_in`, with the port and address as they go on the wire.
+    #[repr(C)]
+    pub struct Address {
+        pub family: u16,
+        pub port: [u8; 2],
+        pub ip: [u8; 4],
+        pub zero: [u8; 8],
+    }
     unsafe extern "C" {
         pub fn epoll_create1(flags: i32) -> i32;
         pub fn epoll_ctl(poll: i32, operation: i32, descriptor: i32, event: *mut Event) -> i32;
+        pub fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+        pub fn connect(descriptor: i32, address: *const Address, size: u32) -> i32;
         pub fn epoll_wait(poll: i32, events: *mut Event, count: i32, timeout: i32) -> i32;
     }
     pub const IN: u32 = 1;
@@ -268,6 +278,28 @@ struct Connection {
     sent: usize,
     expected: usize,
     started: Instant,
+}
+
+/// Starts to connect and doesn't wait. Writes and reads say `WouldBlock` until it is done. A server whose
+/// accept queue is full can take a second to answer, which must not hold up this thread's other connections.
+fn connect(address: SocketAddr) -> std::io::Result<TcpStream> {
+    let SocketAddr::V4(v4) = address else { panic!("ADDR has to be IPv4") };
+    const STREAM: i32 = 1 | 0o4000 | 0o2000000; // SOCK_STREAM, SOCK_NONBLOCK, SOCK_CLOEXEC
+    const IN_PROGRESS: i32 = 115;
+    let descriptor = unsafe { epoll::socket(2, STREAM, 0) };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stream = unsafe { TcpStream::from_raw_fd(descriptor) };
+    stream.set_nodelay(true)?;
+    let address = epoll::Address { family: 2, port: v4.port().to_be_bytes(), ip: v4.ip().octets(), zero: [0; 8] };
+    if unsafe { epoll::connect(descriptor, &address, 16) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(IN_PROGRESS) {
+            return Err(error);
+        }
+    }
+    Ok(stream)
 }
 
 struct Client {
@@ -289,12 +321,7 @@ impl Client {
     fn send(&mut self, index: usize) {
         self.connections[index].started = Instant::now();
         while self.connections[index].stream.is_none() {
-            let connected = TcpStream::connect(self.options.address).and_then(|stream| {
-                stream.set_nodelay(true)?;
-                stream.set_nonblocking(true)?;
-                Ok(stream)
-            });
-            match connected {
+            match connect(self.options.address) {
                 Ok(stream) => {
                     let mut event = epoll::Event { flags: epoll::IN | epoll::OUT | 0x2000 | epoll::EDGE, token: index as u64 };
                     let answer = unsafe { epoll::epoll_ctl(self.poll.as_raw_fd(), 1, stream.as_raw_fd(), &mut event) };

@@ -239,8 +239,8 @@ This serves `./public` under `/assets` for GET and HEAD, with `ETag`, `If-None-M
 ```rust
 Config::default()
     .port(8080)                          // 0 picks a free port
-    .workers(256)                        // threads, and so open connections
-    .backlog(1024)                       // accepted connections waiting for a worker
+    .loops(8)                            // event loops, each a thread; one per core by default
+    .max_connections(10_000)             // open at once, over all loops
     .max_head(16 * 1024)                 // request line and headers
     .max_headers(100)
     .max_body(1024 * 1024)               // after chunked decoding
@@ -252,7 +252,18 @@ Config::default()
     .access_log(true)
 ```
 
-Requests over a limit are refused with 413, 431, 408 and the like, and the connection is closed. When every worker is busy and connections queue up, workers close kept-alive connections after their current response so that queued clients get a turn. When the queue is full, new connections get 503 with `Retry-After`.
+Requests over a limit are refused with 413, 431, 408 and the like, and the connection is closed. A connection beyond `max_connections` gets 503 with `Retry-After`.
+
+By default a few event loops serve all connections, and a handler runs on its loop's thread. That is fastest for handlers that compute or look things up in memory. If yours block, on another service or a slow disk, give each connection a thread:
+
+```rust
+Config::default()
+    .engine(Engine::Threads)
+    .workers(256)                        // threads, and so open connections
+    .backlog(1024)                       // accepted connections waiting for a worker
+```
+
+When every worker is busy and connections queue up, workers then close kept-alive connections after their current response so that queued clients get a turn. When the queue is full, new connections get 503.
 
 The `Host` header has to name an allowed host. This stops DNS rebinding, where a web page on another site resolves its own name to 127.0.0.1 and talks to your local server. Requests for other hosts get 421.
 
@@ -275,10 +286,10 @@ The parser takes any `parse::Wire`, so its tests feed requests split at every by
 
 ## Running in the background
 
-`app.bind(config)` starts serving and returns a `Running`, with `local_addr()`, `wait()` and `shutdown()`. `shutdown` stops accepting, lets each worker finish its current request, and joins them. A worker that is waiting on an idle kept-alive connection takes up to `idle_timeout` to notice.
+`app.bind(config)` starts serving and returns a `Running`, with `local_addr()`, `wait()` and `shutdown()`. `shutdown` stops accepting, closes idle connections, finishes the requests that are under way, and joins the threads. With `Engine::Threads`, a worker that is waiting on an idle kept-alive connection takes up to `idle_timeout` to notice.
 
 ## Rules for handlers
 
 - **Don't panic.** In the Rattle dialect, overflow, a bad index or an `unwrap` on `None` panics, and a panic aborts the whole process. Return an error response instead.
 - **Treat everything in a request as hostile,** including headers, the path and the body. Escape text for HTML with `escape_html`, and build JSON with `json::Value`, never by hand.
-- **Don't block for long.** Each request holds a worker until it returns.
+- **Don't block an event loop.** While a handler runs, its loop's other connections wait. Use `Engine::Threads` for handlers that block.

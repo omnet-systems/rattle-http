@@ -1,0 +1,3652 @@
+{
+ "machine": {
+  "cpu": "Intel(R) Core(TM) 7 150U",
+  "kernel": "7.0.0-48-generic",
+  "server_cpus": "0-1",
+  "client_cpus": "2-11",
+  "load_after": [
+   4.58544921875,
+   4.1806640625,
+   4.68115234375
+  ],
+  "rounds": 5,
+  "duration_s": 3,
+  "warmup_s": 0.5
+ },
+ "servers": {
+  "rattle-http": "this repository, built by Rattle at -O3 --whole-program (`--unproved`)",
+  "rattle-http v0": "commit 066f470, before this rewrite, built by Rattle at -O3 --whole-program: one connection at a time, no keep-alive",
+  "hyper": "hyper 1.x on tokio, multi-threaded runtime",
+  "axum": "axum 0.8 on tokio, multi-threaded runtime",
+  "go net/http": "go1.26.8 standard library",
+  "nginx": "nginx/1.28.3 (Ubuntu), `return 200` from config, 2 workers",
+  "node http": "Node.js v22.23.1, one process",
+  "java httpserver": "JDK 21.0.11 com.sun.net.httpserver on virtual threads",
+  "python http.server": "Python 3.14.4 ThreadingHTTPServer"
+ },
+ "results": {
+  "rattle-http": {
+   "plaintext c1": [
+    {
+     "requests": 345219,
+     "rps": 115066.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 34,
+     "p50_us": 7.9,
+     "p90_us": 12.8,
+     "p99_us": 15.5,
+     "p999_us": 18.7,
+     "max_us": 162.4
+    },
+    {
+     "requests": 355411,
+     "rps": 118462.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 35,
+     "p50_us": 7.9,
+     "p90_us": 9.3,
+     "p99_us": 14.8,
+     "p999_us": 17.2,
+     "max_us": 280.1
+    },
+    {
+     "requests": 352937,
+     "rps": 117643.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 35,
+     "p50_us": 7.9,
+     "p90_us": 9.1,
+     "p99_us": 15.5,
+     "p999_us": 18.7,
+     "max_us": 987.5
+    },
+    {
+     "requests": 367860,
+     "rps": 122612.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 37,
+     "p50_us": 8.1,
+     "p90_us": 8.2,
+     "p99_us": 10.2,
+     "p999_us": 15.0,
+     "max_us": 361.9
+    },
+    {
+     "requests": 328429,
+     "rps": 109469.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 33,
+     "p50_us": 8.0,
+     "p90_us": 13.8,
+     "p99_us": 15.6,
+     "p999_us": 19.5,
+     "max_us": 154.3
+    }
+   ],
+   "plaintext c16": [
+    {
+     "requests": 1311836,
+     "rps": 437269.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 36.4,
+     "p90_us": 41.0,
+     "p99_us": 46.1,
+     "p999_us": 52.2,
+     "max_us": 887.3
+    },
+    {
+     "requests": 1314296,
+     "rps": 438089.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 36.4,
+     "p90_us": 41.0,
+     "p99_us": 46.1,
+     "p999_us": 52.2,
+     "max_us": 817.1
+    },
+    {
+     "requests": 1311918,
+     "rps": 437296.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 36.4,
+     "p90_us": 41.0,
+     "p99_us": 46.1,
+     "p999_us": 51.7,
+     "max_us": 1403.7
+    },
+    {
+     "requests": 1311904,
+     "rps": 437292.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 36.4,
+     "p90_us": 41.0,
+     "p99_us": 45.6,
+     "p999_us": 51.7,
+     "max_us": 1064.5
+    },
+    {
+     "requests": 1366110,
+     "rps": 455360.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 136,
+     "p50_us": 35.8,
+     "p90_us": 40.4,
+     "p99_us": 46.1,
+     "p999_us": 52.2,
+     "max_us": 1503.0
+    }
+   ],
+   "plaintext c64": [
+    {
+     "requests": 1408207,
+     "rps": 469392.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 137.2,
+     "p90_us": 147.5,
+     "p99_us": 155.6,
+     "p999_us": 165.9,
+     "max_us": 2639.1
+    },
+    {
+     "requests": 1403926,
+     "rps": 467965.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 137.2,
+     "p90_us": 149.5,
+     "p99_us": 157.7,
+     "p999_us": 170.0,
+     "max_us": 3046.6
+    },
+    {
+     "requests": 1300396,
+     "rps": 433456.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 145.4,
+     "p90_us": 174.1,
+     "p99_us": 192.5,
+     "p999_us": 243.7,
+     "max_us": 3784.7
+    },
+    {
+     "requests": 1400927,
+     "rps": 466970.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 137.2,
+     "p90_us": 147.5,
+     "p99_us": 155.6,
+     "p999_us": 163.8,
+     "max_us": 936.9
+    },
+    {
+     "requests": 1365612,
+     "rps": 455194.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 141.3,
+     "p90_us": 151.6,
+     "p99_us": 159.7,
+     "p999_us": 174.1,
+     "max_us": 3163.3
+    }
+   ],
+   "plaintext c256": [
+    {
+     "requests": 1318887,
+     "rps": 439620.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 581.6,
+     "p90_us": 606.2,
+     "p99_us": 630.8,
+     "p999_us": 729.1,
+     "max_us": 1013562.7
+    },
+    {
+     "requests": 1326800,
+     "rps": 442257.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 581.6,
+     "p90_us": 598.0,
+     "p99_us": 606.2,
+     "p999_us": 663.6,
+     "max_us": 1047135.0
+    },
+    {
+     "requests": 1301096,
+     "rps": 433686.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 589.8,
+     "p90_us": 630.8,
+     "p99_us": 671.7,
+     "p999_us": 745.5,
+     "max_us": 3565.5
+    },
+    {
+     "requests": 1317842,
+     "rps": 439271.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 581.6,
+     "p90_us": 598.0,
+     "p99_us": 647.2,
+     "p999_us": 671.7,
+     "max_us": 1031528.3
+    },
+    {
+     "requests": 1332341,
+     "rps": 444104.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 581.6,
+     "p90_us": 598.0,
+     "p99_us": 606.2,
+     "p999_us": 622.6,
+     "max_us": 1042875.0
+    }
+   ],
+   "json c64": [
+    {
+     "requests": 1306096,
+     "rps": 435356.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 147.5,
+     "p90_us": 155.6,
+     "p99_us": 163.8,
+     "p999_us": 221.2,
+     "max_us": 1240.3
+    },
+    {
+     "requests": 1299890,
+     "rps": 433287.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 147.5,
+     "p90_us": 155.6,
+     "p99_us": 163.8,
+     "p999_us": 176.1,
+     "max_us": 1392.3
+    },
+    {
+     "requests": 1313217,
+     "rps": 437730.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 145.4,
+     "p90_us": 153.6,
+     "p99_us": 174.1,
+     "p999_us": 223.2,
+     "max_us": 3833.5
+    },
+    {
+     "requests": 1320981,
+     "rps": 440317.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 145.4,
+     "p90_us": 153.6,
+     "p99_us": 161.8,
+     "p999_us": 172.0,
+     "max_us": 1182.6
+    },
+    {
+     "requests": 1318661,
+     "rps": 439544.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 145.4,
+     "p90_us": 153.6,
+     "p99_us": 159.7,
+     "p999_us": 170.0,
+     "max_us": 1106.4
+    }
+   ],
+   "plaintext c64 pipelined x16": [
+    {
+     "requests": 6692162,
+     "rps": 2230675.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 704,
+     "p50_us": 454.7,
+     "p90_us": 471.0,
+     "p99_us": 520.2,
+     "p999_us": 802.8,
+     "max_us": 3035.5
+    },
+    {
+     "requests": 6751603,
+     "rps": 2250487.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 704,
+     "p50_us": 450.6,
+     "p90_us": 462.8,
+     "p99_us": 499.7,
+     "p999_us": 679.9,
+     "max_us": 1691.1
+    },
+    {
+     "requests": 6750001,
+     "rps": 2249951.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 704,
+     "p50_us": 450.6,
+     "p90_us": 466.9,
+     "p99_us": 499.7,
+     "p999_us": 786.4,
+     "max_us": 1744.3
+    },
+    {
+     "requests": 6795114,
+     "rps": 2264991.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 704,
+     "p50_us": 450.6,
+     "p90_us": 462.8,
+     "p99_us": 479.2,
+     "p999_us": 729.1,
+     "max_us": 2136.6
+    },
+    {
+     "requests": 6794548,
+     "rps": 2264802.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 704,
+     "p50_us": 446.5,
+     "p90_us": 462.8,
+     "p99_us": 491.5,
+     "p999_us": 778.2,
+     "max_us": 2183.6
+    }
+   ],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 453253,
+     "rps": 151081.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 453253,
+     "p50_us": 91.1,
+     "p90_us": 106.5,
+     "p99_us": 167.9,
+     "p999_us": 249.9,
+     "max_us": 3903.4
+    },
+    {
+     "requests": 433697,
+     "rps": 144562.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 433695,
+     "p50_us": 96.3,
+     "p90_us": 120.8,
+     "p99_us": 186.4,
+     "p999_us": 249.9,
+     "max_us": 2788.5
+    },
+    {
+     "requests": 437981,
+     "rps": 145990.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 437982,
+     "p50_us": 95.2,
+     "p90_us": 115.7,
+     "p99_us": 178.2,
+     "p999_us": 243.7,
+     "max_us": 4128.6
+    },
+    {
+     "requests": 458661,
+     "rps": 152884.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 458661,
+     "p50_us": 91.1,
+     "p90_us": 107.5,
+     "p99_us": 165.9,
+     "p999_us": 229.4,
+     "max_us": 3623.1
+    },
+    {
+     "requests": 443074,
+     "rps": 147688.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 443072,
+     "p50_us": 93.2,
+     "p90_us": 118.8,
+     "p99_us": 188.4,
+     "p999_us": 256.0,
+     "max_us": 3710.0
+    }
+   ]
+  },
+  "rattle-http v0": {
+   "plaintext c1": [],
+   "plaintext c16": [],
+   "plaintext c64": [],
+   "plaintext c256": [],
+   "json c64": [],
+   "plaintext c64 pipelined x16": [],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 374177,
+     "rps": 124722.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 374177,
+     "p50_us": 116.7,
+     "p90_us": 128.0,
+     "p99_us": 213.0,
+     "p999_us": 290.8,
+     "max_us": 690.3
+    },
+    {
+     "requests": 412797,
+     "rps": 137596.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 412794,
+     "p50_us": 103.4,
+     "p90_us": 111.6,
+     "p99_us": 223.2,
+     "p999_us": 344.1,
+     "max_us": 2273.8
+    },
+    {
+     "requests": 421912,
+     "rps": 140634.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 421912,
+     "p50_us": 103.4,
+     "p90_us": 108.5,
+     "p99_us": 200.7,
+     "p999_us": 247.8,
+     "max_us": 1459.8
+    },
+    {
+     "requests": 367151,
+     "rps": 122381.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 367152,
+     "p50_us": 117.8,
+     "p90_us": 128.0,
+     "p99_us": 231.4,
+     "p999_us": 323.6,
+     "max_us": 449.3
+    },
+    {
+     "requests": 364338,
+     "rps": 121443.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 364337,
+     "p50_us": 117.8,
+     "p90_us": 133.1,
+     "p99_us": 210.9,
+     "p999_us": 299.0,
+     "max_us": 725.5
+    }
+   ]
+  },
+  "hyper": {
+   "plaintext c1": [
+    {
+     "requests": 345573,
+     "rps": 115187.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.4,
+     "p90_us": 8.7,
+     "p99_us": 14.2,
+     "p999_us": 17.2,
+     "max_us": 167.0
+    },
+    {
+     "requests": 360942,
+     "rps": 120306.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.3,
+     "p90_us": 8.4,
+     "p99_us": 10.9,
+     "p999_us": 14.0,
+     "max_us": 132.2
+    },
+    {
+     "requests": 342826,
+     "rps": 114268.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.3,
+     "p90_us": 9.3,
+     "p99_us": 14.6,
+     "p999_us": 17.2,
+     "max_us": 253.0
+    },
+    {
+     "requests": 331814,
+     "rps": 110597.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.2,
+     "p90_us": 13.3,
+     "p99_us": 15.4,
+     "p999_us": 18.9,
+     "max_us": 157.7
+    },
+    {
+     "requests": 365440,
+     "rps": 121805.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.1,
+     "p90_us": 8.3,
+     "p99_us": 13.1,
+     "p999_us": 15.6,
+     "max_us": 1056.3
+    }
+   ],
+   "plaintext c16": [
+    {
+     "requests": 1198572,
+     "rps": 399515.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 39.9,
+     "p90_us": 54.8,
+     "p99_us": 62.0,
+     "p999_us": 68.6,
+     "max_us": 1057.8
+    },
+    {
+     "requests": 1199460,
+     "rps": 399811.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 39.9,
+     "p90_us": 54.8,
+     "p99_us": 62.0,
+     "p999_us": 68.6,
+     "max_us": 1168.1
+    },
+    {
+     "requests": 1195629,
+     "rps": 398534.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 39.9,
+     "p90_us": 54.8,
+     "p99_us": 62.0,
+     "p999_us": 68.6,
+     "max_us": 920.5
+    },
+    {
+     "requests": 1200700,
+     "rps": 400225.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 39.9,
+     "p90_us": 54.8,
+     "p99_us": 62.0,
+     "p999_us": 67.6,
+     "max_us": 1609.6
+    },
+    {
+     "requests": 1201619,
+     "rps": 400531.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 39.9,
+     "p90_us": 54.8,
+     "p99_us": 62.0,
+     "p999_us": 67.6,
+     "max_us": 1180.4
+    }
+   ],
+   "plaintext c64": [
+    {
+     "requests": 1245584,
+     "rps": 415185.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 155.6,
+     "p90_us": 208.9,
+     "p99_us": 229.4,
+     "p999_us": 243.7,
+     "max_us": 1708.4
+    },
+    {
+     "requests": 1231916,
+     "rps": 410630.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 157.7,
+     "p90_us": 210.9,
+     "p99_us": 233.5,
+     "p999_us": 245.8,
+     "max_us": 718.1
+    },
+    {
+     "requests": 1239941,
+     "rps": 413305.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 157.7,
+     "p90_us": 210.9,
+     "p99_us": 229.4,
+     "p999_us": 241.7,
+     "max_us": 470.4
+    },
+    {
+     "requests": 1239513,
+     "rps": 413162.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 157.7,
+     "p90_us": 210.9,
+     "p99_us": 229.4,
+     "p999_us": 243.7,
+     "max_us": 1315.7
+    },
+    {
+     "requests": 1244329,
+     "rps": 414768.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 155.6,
+     "p90_us": 208.9,
+     "p99_us": 229.4,
+     "p999_us": 243.7,
+     "max_us": 1136.3
+    }
+   ],
+   "plaintext c256": [
+    {
+     "requests": 1216307,
+     "rps": 405427.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 630.8,
+     "p90_us": 860.2,
+     "p99_us": 950.3,
+     "p999_us": 1007.6,
+     "max_us": 1017463.0
+    },
+    {
+     "requests": 1169472,
+     "rps": 389816.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 655.4,
+     "p90_us": 892.9,
+     "p99_us": 983.0,
+     "p999_us": 1048.6,
+     "max_us": 1038726.9
+    },
+    {
+     "requests": 1166528,
+     "rps": 388834.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 663.6,
+     "p90_us": 909.3,
+     "p99_us": 1040.4,
+     "p999_us": 1474.6,
+     "max_us": 1057453.2
+    },
+    {
+     "requests": 1186995,
+     "rps": 395656.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 647.2,
+     "p90_us": 884.7,
+     "p99_us": 983.0,
+     "p999_us": 1065.0,
+     "max_us": 2194.9
+    },
+    {
+     "requests": 1207985,
+     "rps": 402653.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 639.0,
+     "p90_us": 868.4,
+     "p99_us": 966.7,
+     "p999_us": 1024.0,
+     "max_us": 1035569.3
+    }
+   ],
+   "json c64": [
+    {
+     "requests": 1151460,
+     "rps": 383812.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 170.0,
+     "p90_us": 227.3,
+     "p99_us": 249.9,
+     "p999_us": 266.2,
+     "max_us": 1475.4
+    },
+    {
+     "requests": 1138301,
+     "rps": 379425.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 170.0,
+     "p90_us": 229.4,
+     "p99_us": 251.9,
+     "p999_us": 270.3,
+     "max_us": 2266.5
+    },
+    {
+     "requests": 1135370,
+     "rps": 378449.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 172.0,
+     "p90_us": 229.4,
+     "p99_us": 256.0,
+     "p999_us": 278.5,
+     "max_us": 835.3
+    },
+    {
+     "requests": 1147375,
+     "rps": 382450.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 170.0,
+     "p90_us": 227.3,
+     "p99_us": 249.9,
+     "p999_us": 266.2,
+     "max_us": 718.8
+    },
+    {
+     "requests": 1148088,
+     "rps": 382687.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 170.0,
+     "p90_us": 227.3,
+     "p99_us": 249.9,
+     "p999_us": 266.2,
+     "max_us": 864.7
+    }
+   ],
+   "plaintext c64 pipelined x16": [
+    {
+     "requests": 1682685,
+     "rps": 560883.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1867.8,
+     "p90_us": 2523.1,
+     "p99_us": 2752.5,
+     "p999_us": 2818.0,
+     "max_us": 2959.7
+    },
+    {
+     "requests": 1681176,
+     "rps": 560380.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1851.4,
+     "p90_us": 2523.1,
+     "p99_us": 2752.5,
+     "p999_us": 2818.0,
+     "max_us": 2960.3
+    },
+    {
+     "requests": 1669559,
+     "rps": 556508.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1867.8,
+     "p90_us": 2555.9,
+     "p99_us": 2752.5,
+     "p999_us": 2850.8,
+     "max_us": 3528.5
+    },
+    {
+     "requests": 1671363,
+     "rps": 557090.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1884.2,
+     "p90_us": 2555.9,
+     "p99_us": 2752.5,
+     "p999_us": 2850.8,
+     "max_us": 2971.2
+    },
+    {
+     "requests": 1669074,
+     "rps": 556346.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1867.8,
+     "p90_us": 2555.9,
+     "p99_us": 2785.3,
+     "p999_us": 2850.8,
+     "max_us": 3076.2
+    }
+   ],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 250442,
+     "rps": 83478.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 250441,
+     "p50_us": 135.2,
+     "p90_us": 219.1,
+     "p99_us": 1228.8,
+     "p999_us": 4784.1,
+     "max_us": 7008.2
+    },
+    {
+     "requests": 305769,
+     "rps": 101920.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 305768,
+     "p50_us": 133.1,
+     "p90_us": 202.8,
+     "p99_us": 376.8,
+     "p999_us": 802.8,
+     "max_us": 3136.4
+    },
+    {
+     "requests": 276722,
+     "rps": 92238.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 276721,
+     "p50_us": 139.3,
+     "p90_us": 221.2,
+     "p99_us": 630.8,
+     "p999_us": 2359.3,
+     "max_us": 6716.9
+    },
+    {
+     "requests": 271107,
+     "rps": 90367.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 271106,
+     "p50_us": 141.3,
+     "p90_us": 223.2,
+     "p99_us": 507.9,
+     "p999_us": 3178.5,
+     "max_us": 6710.3
+    },
+    {
+     "requests": 267053,
+     "rps": 89015.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 267053,
+     "p50_us": 137.2,
+     "p90_us": 225.3,
+     "p99_us": 843.8,
+     "p999_us": 2621.4,
+     "max_us": 5508.0
+    }
+   ]
+  },
+  "axum": {
+   "plaintext c1": [
+    {
+     "requests": 297973,
+     "rps": 99322.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.8,
+     "p90_us": 14.3,
+     "p99_us": 16.0,
+     "p999_us": 21.0,
+     "max_us": 178.9
+    },
+    {
+     "requests": 329519,
+     "rps": 109832.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.7,
+     "p90_us": 9.3,
+     "p99_us": 14.8,
+     "p999_us": 19.2,
+     "max_us": 2002.9
+    },
+    {
+     "requests": 316210,
+     "rps": 105396.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.6,
+     "p90_us": 13.8,
+     "p99_us": 15.5,
+     "p999_us": 20.2,
+     "max_us": 164.9
+    },
+    {
+     "requests": 309414,
+     "rps": 103131.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.7,
+     "p90_us": 14.0,
+     "p99_us": 15.2,
+     "p999_us": 19.7,
+     "max_us": 242.9
+    },
+    {
+     "requests": 316411,
+     "rps": 105463.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 8.6,
+     "p90_us": 14.1,
+     "p99_us": 15.1,
+     "p999_us": 19.5,
+     "max_us": 211.0
+    }
+   ],
+   "plaintext c16": [
+    {
+     "requests": 1061920,
+     "rps": 353965.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 45.1,
+     "p90_us": 62.0,
+     "p99_us": 69.6,
+     "p999_us": 79.9,
+     "max_us": 3474.3
+    },
+    {
+     "requests": 1066741,
+     "rps": 355573.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 45.1,
+     "p90_us": 61.4,
+     "p99_us": 69.6,
+     "p999_us": 75.8,
+     "max_us": 2844.1
+    },
+    {
+     "requests": 1067630,
+     "rps": 355869.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 45.1,
+     "p90_us": 61.4,
+     "p99_us": 69.6,
+     "p999_us": 75.8,
+     "max_us": 1372.7
+    },
+    {
+     "requests": 1069865,
+     "rps": 356614.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 44.5,
+     "p90_us": 61.4,
+     "p99_us": 69.6,
+     "p999_us": 75.8,
+     "max_us": 589.6
+    },
+    {
+     "requests": 1069786,
+     "rps": 356587.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 44.5,
+     "p90_us": 61.4,
+     "p99_us": 69.6,
+     "p999_us": 75.8,
+     "max_us": 850.4
+    }
+   ],
+   "plaintext c64": [
+    {
+     "requests": 1104148,
+     "rps": 368041.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 176.1,
+     "p90_us": 237.6,
+     "p99_us": 258.0,
+     "p999_us": 278.5,
+     "max_us": 1278.6
+    },
+    {
+     "requests": 981205,
+     "rps": 327061.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 196.6,
+     "p90_us": 270.3,
+     "p99_us": 299.0,
+     "p999_us": 323.6,
+     "max_us": 3258.3
+    },
+    {
+     "requests": 1113119,
+     "rps": 371032.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 174.1,
+     "p90_us": 235.5,
+     "p99_us": 258.0,
+     "p999_us": 274.4,
+     "max_us": 525.4
+    },
+    {
+     "requests": 1116204,
+     "rps": 372060.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 174.1,
+     "p90_us": 233.5,
+     "p99_us": 258.0,
+     "p999_us": 274.4,
+     "max_us": 679.3
+    },
+    {
+     "requests": 1097697,
+     "rps": 365891.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 178.2,
+     "p90_us": 237.6,
+     "p99_us": 270.3,
+     "p999_us": 290.8,
+     "max_us": 3813.0
+    }
+   ],
+   "plaintext c256": [
+    {
+     "requests": 965478,
+     "rps": 321819.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 786.4,
+     "p90_us": 1114.1,
+     "p99_us": 1261.6,
+     "p999_us": 1359.9,
+     "max_us": 1025745.4
+    },
+    {
+     "requests": 956151,
+     "rps": 318710.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 811.0,
+     "p90_us": 1114.1,
+     "p99_us": 1212.4,
+     "p999_us": 1261.6,
+     "max_us": 1047455.3
+    },
+    {
+     "requests": 1041212,
+     "rps": 347062.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 737.3,
+     "p90_us": 1015.8,
+     "p99_us": 1130.5,
+     "p999_us": 1212.4,
+     "max_us": 1994.9
+    },
+    {
+     "requests": 1045106,
+     "rps": 348361.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 737.3,
+     "p90_us": 1007.6,
+     "p99_us": 1114.1,
+     "p999_us": 1179.6,
+     "max_us": 1914.0
+    },
+    {
+     "requests": 1106831,
+     "rps": 368935.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 696.3,
+     "p90_us": 950.3,
+     "p99_us": 1032.2,
+     "p999_us": 1081.3,
+     "max_us": 1054615.3
+    }
+   ],
+   "json c64": [
+    {
+     "requests": 919502,
+     "rps": 306494.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 213.0,
+     "p90_us": 286.7,
+     "p99_us": 315.4,
+     "p999_us": 340.0,
+     "max_us": 1499.0
+    },
+    {
+     "requests": 928197,
+     "rps": 309392.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 208.9,
+     "p90_us": 282.6,
+     "p99_us": 311.3,
+     "p999_us": 335.9,
+     "max_us": 2113.8
+    },
+    {
+     "requests": 1010799,
+     "rps": 336926.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 192.5,
+     "p90_us": 260.1,
+     "p99_us": 286.7,
+     "p999_us": 315.4,
+     "max_us": 1972.5
+    },
+    {
+     "requests": 1011298,
+     "rps": 337092.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 192.5,
+     "p90_us": 260.1,
+     "p99_us": 286.7,
+     "p999_us": 307.2,
+     "max_us": 3299.7
+    },
+    {
+     "requests": 1064471,
+     "rps": 354816.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 182.3,
+     "p90_us": 245.8,
+     "p99_us": 270.3,
+     "p999_us": 282.6,
+     "max_us": 1303.2
+    }
+   ],
+   "plaintext c64 pipelined x16": [
+    {
+     "requests": 74393,
+     "rps": 24796.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 41418.8,
+     "p90_us": 42467.3,
+     "p99_us": 42991.6,
+     "p999_us": 43967.9,
+     "max_us": 43967.9
+    },
+    {
+     "requests": 74363,
+     "rps": 24787.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 41418.8,
+     "p90_us": 41943.0,
+     "p99_us": 42991.6,
+     "p999_us": 43733.0,
+     "max_us": 43733.0
+    },
+    {
+     "requests": 74384,
+     "rps": 24794.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 41418.8,
+     "p90_us": 42467.3,
+     "p99_us": 42991.6,
+     "p999_us": 42991.6,
+     "max_us": 43048.8
+    },
+    {
+     "requests": 74846,
+     "rps": 24947.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 41418.8,
+     "p90_us": 42467.3,
+     "p99_us": 43515.9,
+     "p999_us": 43515.9,
+     "max_us": 43802.2
+    },
+    {
+     "requests": 74483,
+     "rps": 24826.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 41418.8,
+     "p90_us": 42467.3,
+     "p99_us": 42991.6,
+     "p999_us": 43086.7,
+     "max_us": 43086.7
+    }
+   ],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 284127,
+     "rps": 94707.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 284126,
+     "p50_us": 135.2,
+     "p90_us": 219.1,
+     "p99_us": 630.8,
+     "p999_us": 1687.6,
+     "max_us": 5381.4
+    },
+    {
+     "requests": 270299,
+     "rps": 90097.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 270297,
+     "p50_us": 137.2,
+     "p90_us": 225.3,
+     "p99_us": 852.0,
+     "p999_us": 2129.9,
+     "max_us": 5697.8
+    },
+    {
+     "requests": 280510,
+     "rps": 93501.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 280509,
+     "p50_us": 137.2,
+     "p90_us": 219.1,
+     "p99_us": 704.5,
+     "p999_us": 1622.0,
+     "max_us": 3552.4
+    },
+    {
+     "requests": 266831,
+     "rps": 88941.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 266828,
+     "p50_us": 137.2,
+     "p90_us": 219.1,
+     "p99_us": 901.1,
+     "p999_us": 2588.7,
+     "max_us": 4941.3
+    },
+    {
+     "requests": 262575,
+     "rps": 87523.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 262569,
+     "p50_us": 135.2,
+     "p90_us": 225.3,
+     "p99_us": 917.5,
+     "p999_us": 2392.1,
+     "max_us": 1003160.8
+    }
+   ]
+  },
+  "go net/http": {
+   "plaintext c1": [
+    {
+     "requests": 165962,
+     "rps": 55317.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 18.4,
+     "p90_us": 21.0,
+     "p99_us": 24.3,
+     "p999_us": 69.6,
+     "max_us": 364.8
+    },
+    {
+     "requests": 231646,
+     "rps": 77210.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 11.6,
+     "p90_us": 16.4,
+     "p99_us": 21.2,
+     "p999_us": 68.6,
+     "max_us": 336.7
+    },
+    {
+     "requests": 189280,
+     "rps": 63091.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 15.7,
+     "p90_us": 20.7,
+     "p99_us": 25.3,
+     "p999_us": 92.2,
+     "max_us": 2846.5
+    },
+    {
+     "requests": 214896,
+     "rps": 71630.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 13.1,
+     "p90_us": 18.7,
+     "p99_us": 23.3,
+     "p999_us": 81.9,
+     "max_us": 467.5
+    },
+    {
+     "requests": 230304,
+     "rps": 76765.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 11.6,
+     "p90_us": 16.1,
+     "p99_us": 21.5,
+     "p999_us": 74.8,
+     "max_us": 326.8
+    }
+   ],
+   "plaintext c16": [
+    {
+     "requests": 536762,
+     "rps": 178917.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 80.9,
+     "p90_us": 167.9,
+     "p99_us": 254.0,
+     "p999_us": 450.6,
+     "max_us": 3543.9
+    },
+    {
+     "requests": 537939,
+     "rps": 179310.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 80.9,
+     "p90_us": 170.0,
+     "p99_us": 251.9,
+     "p999_us": 430.1,
+     "max_us": 3567.6
+    },
+    {
+     "requests": 547622,
+     "rps": 182536.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 80.9,
+     "p90_us": 165.9,
+     "p99_us": 247.8,
+     "p999_us": 413.7,
+     "max_us": 3790.3
+    },
+    {
+     "requests": 535731,
+     "rps": 178573.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 81.9,
+     "p90_us": 167.9,
+     "p99_us": 254.0,
+     "p999_us": 434.2,
+     "max_us": 3368.7
+    },
+    {
+     "requests": 536297,
+     "rps": 178762.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 80.9,
+     "p90_us": 170.0,
+     "p99_us": 251.9,
+     "p999_us": 434.2,
+     "max_us": 3767.6
+    }
+   ],
+   "plaintext c64": [
+    {
+     "requests": 543412,
+     "rps": 181131.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 311.3,
+     "p90_us": 712.7,
+     "p99_us": 1007.6,
+     "p999_us": 1261.6,
+     "max_us": 2926.3
+    },
+    {
+     "requests": 543645,
+     "rps": 181211.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 307.2,
+     "p90_us": 712.7,
+     "p99_us": 1024.0,
+     "p999_us": 1327.1,
+     "max_us": 3934.6
+    },
+    {
+     "requests": 544922,
+     "rps": 181637.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 307.2,
+     "p90_us": 712.7,
+     "p99_us": 1007.6,
+     "p999_us": 1343.5,
+     "max_us": 4087.0
+    },
+    {
+     "requests": 543880,
+     "rps": 181289.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 307.2,
+     "p90_us": 712.7,
+     "p99_us": 1024.0,
+     "p999_us": 1310.7,
+     "max_us": 2854.5
+    },
+    {
+     "requests": 536863,
+     "rps": 178950.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 311.3,
+     "p90_us": 720.9,
+     "p99_us": 1065.0,
+     "p999_us": 1441.8,
+     "max_us": 3996.7
+    }
+   ],
+   "plaintext c256": [
+    {
+     "requests": 498456,
+     "rps": 166148.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1507.3,
+     "p90_us": 2621.4,
+     "p99_us": 3670.0,
+     "p999_us": 5111.8,
+     "max_us": 7217.3
+    },
+    {
+     "requests": 497900,
+     "rps": 165961.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1507.3,
+     "p90_us": 2654.2,
+     "p99_us": 3670.0,
+     "p999_us": 5111.8,
+     "max_us": 6456.8
+    },
+    {
+     "requests": 499213,
+     "rps": 166398.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1490.9,
+     "p90_us": 2654.2,
+     "p99_us": 3801.1,
+     "p999_us": 5111.8,
+     "max_us": 6478.0
+    },
+    {
+     "requests": 499220,
+     "rps": 166401.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1490.9,
+     "p90_us": 2621.4,
+     "p99_us": 3670.0,
+     "p999_us": 5111.8,
+     "max_us": 6311.2
+    },
+    {
+     "requests": 495860,
+     "rps": 165283.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1507.3,
+     "p90_us": 2654.2,
+     "p99_us": 3702.8,
+     "p999_us": 5177.3,
+     "max_us": 6482.2
+    }
+   ],
+   "json c64": [
+    {
+     "requests": 506411,
+     "rps": 168797.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 327.7,
+     "p90_us": 770.0,
+     "p99_us": 1146.9,
+     "p999_us": 1458.2,
+     "max_us": 4524.2
+    },
+    {
+     "requests": 505663,
+     "rps": 168550.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 327.7,
+     "p90_us": 778.2,
+     "p99_us": 1163.3,
+     "p999_us": 1523.7,
+     "max_us": 2903.4
+    },
+    {
+     "requests": 506342,
+     "rps": 168777.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 327.7,
+     "p90_us": 770.0,
+     "p99_us": 1163.3,
+     "p999_us": 1540.1,
+     "max_us": 3150.8
+    },
+    {
+     "requests": 504286,
+     "rps": 168091.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 327.7,
+     "p90_us": 778.2,
+     "p99_us": 1163.3,
+     "p999_us": 1589.2,
+     "max_us": 2983.3
+    },
+    {
+     "requests": 504120,
+     "rps": 168036.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 327.7,
+     "p90_us": 778.2,
+     "p99_us": 1163.3,
+     "p999_us": 1458.2,
+     "max_us": 3944.6
+    }
+   ],
+   "plaintext c64 pipelined x16": [
+    {
+     "requests": 594875,
+     "rps": 198288.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 4522.0,
+     "p90_us": 9830.4,
+     "p99_us": 15466.5,
+     "p999_us": 22020.1,
+     "max_us": 40153.9
+    },
+    {
+     "requests": 599314,
+     "rps": 199758.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 4522.0,
+     "p90_us": 9699.3,
+     "p99_us": 15335.4,
+     "p999_us": 24903.7,
+     "max_us": 36493.9
+    },
+    {
+     "requests": 594758,
+     "rps": 198251.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 4587.5,
+     "p90_us": 9830.4,
+     "p99_us": 15073.3,
+     "p999_us": 22544.4,
+     "max_us": 32695.5
+    },
+    {
+     "requests": 597686,
+     "rps": 199216.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 4522.0,
+     "p90_us": 9699.3,
+     "p99_us": 15990.8,
+     "p999_us": 22806.5,
+     "max_us": 41723.7
+    },
+    {
+     "requests": 598259,
+     "rps": 199409.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 4456.4,
+     "p90_us": 9830.4,
+     "p99_us": 17039.4,
+     "p999_us": 23855.1,
+     "max_us": 37295.4
+    }
+   ],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 202320,
+     "rps": 67438.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 202318,
+     "p50_us": 217.1,
+     "p90_us": 323.6,
+     "p99_us": 671.7,
+     "p999_us": 1359.9,
+     "max_us": 3418.6
+    },
+    {
+     "requests": 184618,
+     "rps": 61538.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 184615,
+     "p50_us": 227.3,
+     "p90_us": 344.1,
+     "p99_us": 917.5,
+     "p999_us": 4259.8,
+     "max_us": 6097.2
+    },
+    {
+     "requests": 194802,
+     "rps": 64932.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 194801,
+     "p50_us": 221.2,
+     "p90_us": 356.4,
+     "p99_us": 704.5,
+     "p999_us": 1261.6,
+     "max_us": 3480.8
+    },
+    {
+     "requests": 201577,
+     "rps": 67191.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 201576,
+     "p50_us": 217.1,
+     "p90_us": 335.9,
+     "p99_us": 663.6,
+     "p999_us": 1163.3,
+     "max_us": 3121.8
+    },
+    {
+     "requests": 195078,
+     "rps": 65024.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 195078,
+     "p50_us": 225.3,
+     "p90_us": 340.0,
+     "p99_us": 696.3,
+     "p999_us": 1294.3,
+     "max_us": 3320.7
+    }
+   ]
+  },
+  "nginx": {
+   "plaintext c1": [
+    {
+     "requests": 322059,
+     "rps": 107348.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 32,
+     "p50_us": 8.4,
+     "p90_us": 13.7,
+     "p99_us": 16.4,
+     "p999_us": 23.0,
+     "max_us": 1343.4
+    },
+    {
+     "requests": 342228,
+     "rps": 114068.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 34,
+     "p50_us": 8.3,
+     "p90_us": 8.8,
+     "p99_us": 15.0,
+     "p999_us": 18.2,
+     "max_us": 160.0
+    },
+    {
+     "requests": 342936,
+     "rps": 114304.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 35,
+     "p50_us": 8.3,
+     "p90_us": 8.8,
+     "p99_us": 15.1,
+     "p999_us": 19.5,
+     "max_us": 214.7
+    },
+    {
+     "requests": 318836,
+     "rps": 106271.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 32,
+     "p50_us": 8.3,
+     "p90_us": 13.7,
+     "p99_us": 15.7,
+     "p999_us": 20.2,
+     "max_us": 287.9
+    },
+    {
+     "requests": 352455,
+     "rps": 117477.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 35,
+     "p50_us": 8.3,
+     "p90_us": 8.6,
+     "p99_us": 14.0,
+     "p999_us": 16.9,
+     "max_us": 219.8
+    }
+   ],
+   "plaintext c16": [
+    {
+     "requests": 1004667,
+     "rps": 334881.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 95,
+     "p50_us": 57.3,
+     "p90_us": 80.9,
+     "p99_us": 90.1,
+     "p999_us": 137.2,
+     "max_us": 3628.4
+    },
+    {
+     "requests": 1174632,
+     "rps": 391535.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 121,
+     "p50_us": 40.4,
+     "p90_us": 60.9,
+     "p99_us": 71.7,
+     "p999_us": 77.8,
+     "max_us": 1043.9
+    },
+    {
+     "requests": 1048266,
+     "rps": 349414.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 111,
+     "p50_us": 45.1,
+     "p90_us": 78.8,
+     "p99_us": 86.0,
+     "p999_us": 91.1,
+     "max_us": 3509.4
+    },
+    {
+     "requests": 985888,
+     "rps": 328622.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 103,
+     "p50_us": 52.7,
+     "p90_us": 78.8,
+     "p99_us": 86.0,
+     "p999_us": 92.2,
+     "max_us": 2495.5
+    },
+    {
+     "requests": 1143854,
+     "rps": 381276.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 106,
+     "p50_us": 41.5,
+     "p90_us": 65.5,
+     "p99_us": 79.9,
+     "p999_us": 87.0,
+     "max_us": 3154.5
+    }
+   ],
+   "plaintext c64": [
+    {
+     "requests": 1050657,
+     "rps": 350211.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 79,
+     "p50_us": 196.6,
+     "p90_us": 270.3,
+     "p99_us": 282.6,
+     "p999_us": 299.0,
+     "max_us": 2569.0
+    },
+    {
+     "requests": 1161997,
+     "rps": 387324.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 101,
+     "p50_us": 165.9,
+     "p90_us": 254.0,
+     "p99_us": 274.4,
+     "p999_us": 282.6,
+     "max_us": 3723.3
+    },
+    {
+     "requests": 1122225,
+     "rps": 374067.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 97,
+     "p50_us": 121.9,
+     "p90_us": 331.8,
+     "p99_us": 348.2,
+     "p999_us": 356.4,
+     "max_us": 3047.7
+    },
+    {
+     "requests": 1223768,
+     "rps": 407918.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 157.7,
+     "p90_us": 204.8,
+     "p99_us": 233.5,
+     "p999_us": 247.8,
+     "max_us": 1301.1
+    },
+    {
+     "requests": 1221654,
+     "rps": 407207.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 90,
+     "p50_us": 157.7,
+     "p90_us": 229.4,
+     "p99_us": 243.7,
+     "p999_us": 249.9,
+     "max_us": 3369.1
+    }
+   ],
+   "plaintext c256": [
+    {
+     "requests": 1015088,
+     "rps": 338355.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 737.3,
+     "p90_us": 827.4,
+     "p99_us": 884.7,
+     "p999_us": 1474.6,
+     "max_us": 4495.5
+    },
+    {
+     "requests": 1154772,
+     "rps": 384916.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 663.6,
+     "p90_us": 688.1,
+     "p99_us": 729.1,
+     "p999_us": 770.0,
+     "max_us": 1490.7
+    },
+    {
+     "requests": 1148821,
+     "rps": 382932.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 639.0,
+     "p90_us": 729.1,
+     "p99_us": 737.3,
+     "p999_us": 761.9,
+     "max_us": 3397.5
+    },
+    {
+     "requests": 1222401,
+     "rps": 407458.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 630.8,
+     "p90_us": 647.2,
+     "p99_us": 655.4,
+     "p999_us": 663.6,
+     "max_us": 1237.5
+    },
+    {
+     "requests": 1157117,
+     "rps": 385697.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 671.7,
+     "p90_us": 704.5,
+     "p99_us": 720.9,
+     "p999_us": 737.3,
+     "max_us": 2058.1
+    }
+   ],
+   "json c64": [
+    {
+     "requests": 1082281,
+     "rps": 360755.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 82,
+     "p50_us": 186.4,
+     "p90_us": 286.7,
+     "p99_us": 323.6,
+     "p999_us": 340.0,
+     "max_us": 1010.4
+    },
+    {
+     "requests": 1105272,
+     "rps": 368416.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 82,
+     "p50_us": 213.0,
+     "p90_us": 290.8,
+     "p99_us": 315.4,
+     "p999_us": 327.7,
+     "max_us": 853.3
+    },
+    {
+     "requests": 1099228,
+     "rps": 366401.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 90,
+     "p50_us": 186.4,
+     "p90_us": 243.7,
+     "p99_us": 260.1,
+     "p999_us": 270.3,
+     "max_us": 1394.4
+    },
+    {
+     "requests": 1152054,
+     "rps": 384009.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 91,
+     "p50_us": 167.9,
+     "p90_us": 258.0,
+     "p99_us": 278.5,
+     "p999_us": 290.8,
+     "max_us": 1267.6
+    },
+    {
+     "requests": 1154762,
+     "rps": 384912.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 90,
+     "p50_us": 165.9,
+     "p90_us": 208.9,
+     "p99_us": 278.5,
+     "p999_us": 286.7,
+     "max_us": 1284.2
+    }
+   ],
+   "plaintext c64 pipelined x16": [
+    {
+     "requests": 1414046,
+     "rps": 471339.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 128,
+     "p50_us": 999.4,
+     "p90_us": 2621.4,
+     "p99_us": 4522.0,
+     "p999_us": 6619.1,
+     "max_us": 30088.7
+    },
+    {
+     "requests": 1424975,
+     "rps": 474981.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 134,
+     "p50_us": 1130.5,
+     "p90_us": 2326.5,
+     "p99_us": 3899.4,
+     "p999_us": 5374.0,
+     "max_us": 27221.9
+    },
+    {
+     "requests": 1420088,
+     "rps": 473352.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 126,
+     "p50_us": 991.2,
+     "p90_us": 2654.2,
+     "p99_us": 4522.0,
+     "p999_us": 6422.5,
+     "max_us": 19697.5
+    },
+    {
+     "requests": 1417915,
+     "rps": 472633.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 126,
+     "p50_us": 966.7,
+     "p90_us": 2687.0,
+     "p99_us": 4587.5,
+     "p999_us": 6422.5,
+     "max_us": 17528.8
+    },
+    {
+     "requests": 1425820,
+     "rps": 475263.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 127,
+     "p50_us": 942.1,
+     "p90_us": 2719.7,
+     "p99_us": 4653.1,
+     "p999_us": 6422.5,
+     "max_us": 23014.1
+    }
+   ],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 285400,
+     "rps": 95131.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 285400,
+     "p50_us": 129.0,
+     "p90_us": 231.4,
+     "p99_us": 770.0,
+     "p999_us": 1867.8,
+     "max_us": 6350.4
+    },
+    {
+     "requests": 297138,
+     "rps": 99043.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 297136,
+     "p50_us": 130.0,
+     "p90_us": 231.4,
+     "p99_us": 557.1,
+     "p999_us": 1179.6,
+     "max_us": 4032.5
+    },
+    {
+     "requests": 284702,
+     "rps": 94898.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 284703,
+     "p50_us": 130.0,
+     "p90_us": 229.4,
+     "p99_us": 811.0,
+     "p999_us": 1769.5,
+     "max_us": 4670.6
+    },
+    {
+     "requests": 298107,
+     "rps": 99366.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 298107,
+     "p50_us": 131.1,
+     "p90_us": 229.4,
+     "p99_us": 573.4,
+     "p999_us": 1179.6,
+     "max_us": 3671.5
+    },
+    {
+     "requests": 287820,
+     "rps": 95938.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 287818,
+     "p50_us": 139.3,
+     "p90_us": 223.2,
+     "p99_us": 598.0,
+     "p999_us": 2293.8,
+     "max_us": 5755.0
+    }
+   ]
+  },
+  "node http": {
+   "plaintext c1": [
+    {
+     "requests": 253321,
+     "rps": 84435.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 10.5,
+     "p90_us": 16.6,
+     "p99_us": 19.2,
+     "p999_us": 69.6,
+     "max_us": 234.6
+    },
+    {
+     "requests": 238583,
+     "rps": 79522.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 10.6,
+     "p90_us": 16.6,
+     "p99_us": 19.5,
+     "p999_us": 73.7,
+     "max_us": 198.3
+    },
+    {
+     "requests": 234389,
+     "rps": 78124.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 11.1,
+     "p90_us": 17.2,
+     "p99_us": 21.8,
+     "p999_us": 81.9,
+     "max_us": 2350.6
+    },
+    {
+     "requests": 256480,
+     "rps": 85487.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 10.6,
+     "p90_us": 16.0,
+     "p99_us": 18.9,
+     "p999_us": 69.6,
+     "max_us": 899.2
+    },
+    {
+     "requests": 241211,
+     "rps": 80398.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 10.9,
+     "p90_us": 16.6,
+     "p99_us": 18.9,
+     "p999_us": 70.7,
+     "max_us": 956.3
+    }
+   ],
+   "plaintext c16": [
+    {
+     "requests": 396362,
+     "rps": 132116.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 110.6,
+     "p90_us": 127.0,
+     "p99_us": 229.4,
+     "p999_us": 303.1,
+     "max_us": 2191.2
+    },
+    {
+     "requests": 392615,
+     "rps": 130869.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 112.6,
+     "p90_us": 128.0,
+     "p99_us": 231.4,
+     "p999_us": 307.2,
+     "max_us": 509.7
+    },
+    {
+     "requests": 395649,
+     "rps": 131878.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 112.6,
+     "p90_us": 126.0,
+     "p99_us": 229.4,
+     "p999_us": 307.2,
+     "max_us": 517.0
+    },
+    {
+     "requests": 395523,
+     "rps": 131838.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 111.6,
+     "p90_us": 126.0,
+     "p99_us": 229.4,
+     "p999_us": 307.2,
+     "max_us": 3171.6
+    },
+    {
+     "requests": 392576,
+     "rps": 130850.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 112.6,
+     "p90_us": 128.0,
+     "p99_us": 231.4,
+     "p999_us": 307.2,
+     "max_us": 709.9
+    }
+   ],
+   "plaintext c64": [
+    {
+     "requests": 384728,
+     "rps": 128240.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 495.6,
+     "p90_us": 507.9,
+     "p99_us": 614.4,
+     "p999_us": 950.3,
+     "max_us": 1634.7
+    },
+    {
+     "requests": 382013,
+     "rps": 127329.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 495.6,
+     "p90_us": 512.0,
+     "p99_us": 630.8,
+     "p999_us": 958.5,
+     "max_us": 1184.2
+    },
+    {
+     "requests": 387476,
+     "rps": 129150.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 491.5,
+     "p90_us": 499.7,
+     "p99_us": 606.2,
+     "p999_us": 704.5,
+     "max_us": 1108.6
+    },
+    {
+     "requests": 385965,
+     "rps": 128646.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 491.5,
+     "p90_us": 503.8,
+     "p99_us": 647.2,
+     "p999_us": 966.7,
+     "max_us": 1129.1
+    },
+    {
+     "requests": 385013,
+     "rps": 128335.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 491.5,
+     "p90_us": 503.8,
+     "p99_us": 614.4,
+     "p999_us": 950.3,
+     "max_us": 3619.6
+    }
+   ],
+   "plaintext c256": [
+    {
+     "requests": 377121,
+     "rps": 125698.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2015.2,
+     "p90_us": 2195.5,
+     "p99_us": 2293.8,
+     "p999_us": 2392.1,
+     "max_us": 4006.8
+    },
+    {
+     "requests": 374097,
+     "rps": 124696.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2031.6,
+     "p90_us": 2228.2,
+     "p99_us": 2293.8,
+     "p999_us": 2621.4,
+     "max_us": 5328.0
+    },
+    {
+     "requests": 375077,
+     "rps": 125023.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2031.6,
+     "p90_us": 2228.2,
+     "p99_us": 2326.5,
+     "p999_us": 2424.8,
+     "max_us": 4782.7
+    },
+    {
+     "requests": 377747,
+     "rps": 125913.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2015.2,
+     "p90_us": 2195.5,
+     "p99_us": 2293.8,
+     "p999_us": 2457.6,
+     "max_us": 4044.0
+    },
+    {
+     "requests": 370500,
+     "rps": 123497.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2048.0,
+     "p90_us": 2228.2,
+     "p99_us": 2359.3,
+     "p999_us": 2457.6,
+     "max_us": 4501.1
+    }
+   ],
+   "json c64": [
+    {
+     "requests": 373445,
+     "rps": 124479.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 512.0,
+     "p90_us": 520.2,
+     "p99_us": 671.7,
+     "p999_us": 974.8,
+     "max_us": 1299.3
+    },
+    {
+     "requests": 367344,
+     "rps": 122444.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 520.2,
+     "p90_us": 532.5,
+     "p99_us": 688.1,
+     "p999_us": 983.0,
+     "max_us": 1229.9
+    },
+    {
+     "requests": 370992,
+     "rps": 123656.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 512.0,
+     "p90_us": 524.3,
+     "p99_us": 679.9,
+     "p999_us": 753.7,
+     "max_us": 1715.4
+    },
+    {
+     "requests": 374038,
+     "rps": 124671.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 512.0,
+     "p90_us": 520.2,
+     "p99_us": 671.7,
+     "p999_us": 696.3,
+     "max_us": 1165.4
+    },
+    {
+     "requests": 369644,
+     "rps": 123206.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 516.1,
+     "p90_us": 524.3,
+     "p99_us": 688.1,
+     "p999_us": 999.4,
+     "max_us": 1242.1
+    }
+   ],
+   "plaintext c64 pipelined x16": [
+    {
+     "requests": 489297,
+     "rps": 163089.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 6225.9,
+     "p90_us": 6422.5,
+     "p99_us": 6488.1,
+     "p999_us": 6619.1,
+     "max_us": 7242.0
+    },
+    {
+     "requests": 495253,
+     "rps": 165079.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 6160.4,
+     "p90_us": 6357.0,
+     "p99_us": 6488.1,
+     "p999_us": 12320.8,
+     "max_us": 12446.8
+    },
+    {
+     "requests": 489633,
+     "rps": 163205.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 6225.9,
+     "p90_us": 6422.5,
+     "p99_us": 6488.1,
+     "p999_us": 12320.8,
+     "max_us": 12566.2
+    },
+    {
+     "requests": 489084,
+     "rps": 163017.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 6225.9,
+     "p90_us": 6422.5,
+     "p99_us": 6553.6,
+     "p999_us": 6750.2,
+     "max_us": 12711.0
+    },
+    {
+     "requests": 493552,
+     "rps": 164507.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 6160.4,
+     "p90_us": 6357.0,
+     "p99_us": 6488.1,
+     "p999_us": 12320.8,
+     "max_us": 12564.3
+    }
+   ],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 90611,
+     "rps": 30203.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 90612,
+     "p50_us": 352.3,
+     "p90_us": 565.2,
+     "p99_us": 4718.6,
+     "p999_us": 6160.4,
+     "max_us": 9718.9
+    },
+    {
+     "requests": 83832,
+     "rps": 27943.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 83831,
+     "p50_us": 356.4,
+     "p90_us": 745.5,
+     "p99_us": 5439.5,
+     "p999_us": 6488.1,
+     "max_us": 7139.0
+    },
+    {
+     "requests": 93892,
+     "rps": 31296.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 93892,
+     "p50_us": 344.1,
+     "p90_us": 462.8,
+     "p99_us": 4587.5,
+     "p999_us": 6684.7,
+     "max_us": 8368.4
+    },
+    {
+     "requests": 94102,
+     "rps": 31366.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 94102,
+     "p50_us": 344.1,
+     "p90_us": 630.8,
+     "p99_us": 4587.5,
+     "p999_us": 6488.1,
+     "max_us": 10516.7
+    },
+    {
+     "requests": 108565,
+     "rps": 36185.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 108560,
+     "p50_us": 352.3,
+     "p90_us": 475.1,
+     "p99_us": 2228.2,
+     "p999_us": 4718.6,
+     "max_us": 8449.2
+    }
+   ]
+  },
+  "java httpserver": {
+   "plaintext c1": [
+    {
+     "requests": 119927,
+     "rps": 39973.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 15.2,
+     "p90_us": 49.2,
+     "p99_us": 72.7,
+     "p999_us": 115.7,
+     "max_us": 4485.7
+    },
+    {
+     "requests": 96457,
+     "rps": 32150.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 24.3,
+     "p90_us": 50.2,
+     "p99_us": 73.7,
+     "p999_us": 113.7,
+     "max_us": 4309.7
+    },
+    {
+     "requests": 104988,
+     "rps": 34993.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 23.0,
+     "p90_us": 50.2,
+     "p99_us": 72.7,
+     "p999_us": 108.5,
+     "max_us": 6050.2
+    },
+    {
+     "requests": 103671,
+     "rps": 34554.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 23.0,
+     "p90_us": 49.2,
+     "p99_us": 72.7,
+     "p999_us": 107.5,
+     "max_us": 3703.7
+    },
+    {
+     "requests": 93957,
+     "rps": 31318.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 23.8,
+     "p90_us": 51.2,
+     "p99_us": 75.8,
+     "p999_us": 123.9,
+     "max_us": 4711.4
+    }
+   ],
+   "plaintext c16": [
+    {
+     "requests": 259818,
+     "rps": 86604.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 174.1,
+     "p90_us": 188.4,
+     "p99_us": 483.3,
+     "p999_us": 1212.4,
+     "max_us": 4166.8
+    },
+    {
+     "requests": 291249,
+     "rps": 97082.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 159.7,
+     "p90_us": 202.8,
+     "p99_us": 471.0,
+     "p999_us": 2195.5,
+     "max_us": 4637.4
+    },
+    {
+     "requests": 264049,
+     "rps": 88014.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 174.1,
+     "p90_us": 217.1,
+     "p99_us": 499.7,
+     "p999_us": 1966.1,
+     "max_us": 5403.7
+    },
+    {
+     "requests": 267023,
+     "rps": 89005.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 161.8,
+     "p90_us": 254.0,
+     "p99_us": 532.5,
+     "p999_us": 2261.0,
+     "max_us": 5583.7
+    },
+    {
+     "requests": 270280,
+     "rps": 90091.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 161.8,
+     "p90_us": 237.6,
+     "p99_us": 540.7,
+     "p999_us": 2392.1,
+     "max_us": 4240.9
+    }
+   ],
+   "plaintext c64": [
+    {
+     "requests": 359081,
+     "rps": 119691.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 507.9,
+     "p90_us": 753.7,
+     "p99_us": 1474.6,
+     "p999_us": 2080.8,
+     "max_us": 5288.6
+    },
+    {
+     "requests": 369330,
+     "rps": 123107.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 503.8,
+     "p90_us": 737.3,
+     "p99_us": 1179.6,
+     "p999_us": 1900.5,
+     "max_us": 4223.7
+    },
+    {
+     "requests": 364614,
+     "rps": 121535.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 507.9,
+     "p90_us": 737.3,
+     "p99_us": 1212.4,
+     "p999_us": 2031.6,
+     "max_us": 7919.1
+    },
+    {
+     "requests": 372381,
+     "rps": 124124.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 503.8,
+     "p90_us": 737.3,
+     "p99_us": 901.1,
+     "p999_us": 1654.8,
+     "max_us": 4051.6
+    },
+    {
+     "requests": 346550,
+     "rps": 115514.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 557.1,
+     "p90_us": 729.1,
+     "p99_us": 1024.0,
+     "p999_us": 2392.1,
+     "max_us": 4979.7
+    }
+   ],
+   "plaintext c256": [
+    {
+     "requests": 295587,
+     "rps": 98527.0,
+     "bad_status": 0,
+     "failures": 42471,
+     "connects": 42471,
+     "p50_us": 2457.6,
+     "p90_us": 3473.4,
+     "p99_us": 5570.6,
+     "p999_us": 7274.5,
+     "max_us": 13767.7
+    },
+    {
+     "requests": 304090,
+     "rps": 101361.4,
+     "bad_status": 0,
+     "failures": 44406,
+     "connects": 44406,
+     "p50_us": 2424.8,
+     "p90_us": 3309.6,
+     "p99_us": 4456.4,
+     "p999_us": 6422.5,
+     "max_us": 11654.6
+    },
+    {
+     "requests": 284531,
+     "rps": 94841.7,
+     "bad_status": 0,
+     "failures": 38241,
+     "connects": 38241,
+     "p50_us": 2523.1,
+     "p90_us": 3637.2,
+     "p99_us": 6029.3,
+     "p999_us": 7733.2,
+     "max_us": 10526.7
+    },
+    {
+     "requests": 275140,
+     "rps": 91708.3,
+     "bad_status": 0,
+     "failures": 17293,
+     "connects": 17293,
+     "p50_us": 2818.0,
+     "p90_us": 3309.6,
+     "p99_us": 5046.3,
+     "p999_us": 6815.7,
+     "max_us": 11634.3
+    },
+    {
+     "requests": 295080,
+     "rps": 98358.0,
+     "bad_status": 0,
+     "failures": 37676,
+     "connects": 37676,
+     "p50_us": 2523.1,
+     "p90_us": 3407.9,
+     "p99_us": 4784.1,
+     "p999_us": 6488.1,
+     "max_us": 10816.8
+    }
+   ],
+   "json c64": [
+    {
+     "requests": 380750,
+     "rps": 126911.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 495.6,
+     "p90_us": 712.7,
+     "p99_us": 860.2,
+     "p999_us": 1490.9,
+     "max_us": 4721.8
+    },
+    {
+     "requests": 379577,
+     "rps": 126523.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 495.6,
+     "p90_us": 712.7,
+     "p99_us": 852.0,
+     "p999_us": 1359.9,
+     "max_us": 4699.4
+    },
+    {
+     "requests": 375783,
+     "rps": 125258.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 503.8,
+     "p90_us": 712.7,
+     "p99_us": 852.0,
+     "p999_us": 1572.9,
+     "max_us": 6700.6
+    },
+    {
+     "requests": 289753,
+     "rps": 96578.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 696.3,
+     "p90_us": 712.7,
+     "p99_us": 778.2,
+     "p999_us": 1441.8,
+     "max_us": 2217.7
+    },
+    {
+     "requests": 341340,
+     "rps": 113777.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 581.6,
+     "p90_us": 712.7,
+     "p99_us": 958.5,
+     "p999_us": 2064.4,
+     "max_us": 4787.8
+    }
+   ],
+   "plaintext c64 pipelined x16": [
+    {
+     "requests": 432741,
+     "rps": 144244.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 3833.9,
+     "p90_us": 6619.1,
+     "p99_us": 8126.5,
+     "p999_us": 9830.4,
+     "max_us": 13020.0
+    },
+    {
+     "requests": 461012,
+     "rps": 153667.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 3604.5,
+     "p90_us": 6225.9,
+     "p99_us": 7471.1,
+     "p999_us": 8650.8,
+     "max_us": 11301.5
+    },
+    {
+     "requests": 442530,
+     "rps": 147507.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 3735.6,
+     "p90_us": 6422.5,
+     "p99_us": 8126.5,
+     "p999_us": 11534.3,
+     "max_us": 18535.9
+    },
+    {
+     "requests": 440983,
+     "rps": 146991.4,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 3735.6,
+     "p90_us": 6488.1,
+     "p99_us": 8126.5,
+     "p999_us": 12845.1,
+     "max_us": 18579.6
+    },
+    {
+     "requests": 464343,
+     "rps": 154778.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 3571.7,
+     "p90_us": 6160.4,
+     "p99_us": 7667.7,
+     "p999_us": 9830.4,
+     "max_us": 14140.7
+    }
+   ],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 61479,
+     "rps": 20485.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 61475,
+     "p50_us": 303.1,
+     "p90_us": 1769.5,
+     "p99_us": 6291.5,
+     "p999_us": 7667.7,
+     "max_us": 8619.0
+    },
+    {
+     "requests": 57591,
+     "rps": 19194.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 57586,
+     "p50_us": 352.3,
+     "p90_us": 1900.5,
+     "p99_us": 6750.2,
+     "p999_us": 7798.8,
+     "max_us": 10279.4
+    },
+    {
+     "requests": 58160,
+     "rps": 19386.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 58154,
+     "p50_us": 348.2,
+     "p90_us": 1998.8,
+     "p99_us": 6291.5,
+     "p999_us": 7340.0,
+     "max_us": 8128.8
+    },
+    {
+     "requests": 60934,
+     "rps": 20310.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 60925,
+     "p50_us": 315.4,
+     "p90_us": 1900.5,
+     "p99_us": 5701.6,
+     "p999_us": 6750.2,
+     "max_us": 9064.6
+    },
+    {
+     "requests": 60787,
+     "rps": 20261.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 60780,
+     "p50_us": 323.6,
+     "p90_us": 1867.8,
+     "p99_us": 5963.8,
+     "p999_us": 7602.2,
+     "max_us": 9274.3
+    }
+   ]
+  },
+  "python http.server": {
+   "plaintext c1": [
+    {
+     "requests": 85642,
+     "rps": 28545.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 34.3,
+     "p90_us": 38.4,
+     "p99_us": 43.0,
+     "p999_us": 105.5,
+     "max_us": 217.2
+    },
+    {
+     "requests": 87639,
+     "rps": 29212.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 32.8,
+     "p90_us": 38.4,
+     "p99_us": 43.5,
+     "p999_us": 111.6,
+     "max_us": 285.6
+    },
+    {
+     "requests": 88607,
+     "rps": 29533.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 34.8,
+     "p90_us": 37.4,
+     "p99_us": 42.0,
+     "p999_us": 103.4,
+     "max_us": 331.6
+    },
+    {
+     "requests": 84071,
+     "rps": 28022.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 35.3,
+     "p90_us": 38.9,
+     "p99_us": 57.3,
+     "p999_us": 114.7,
+     "max_us": 1228.5
+    },
+    {
+     "requests": 93975,
+     "rps": 31323.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 31.0,
+     "p90_us": 36.4,
+     "p99_us": 39.9,
+     "p999_us": 96.3,
+     "max_us": 343.0
+    }
+   ],
+   "plaintext c16": [
+    {
+     "requests": 65928,
+     "rps": 21975.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 565.2,
+     "p90_us": 1146.9,
+     "p99_us": 1818.6,
+     "p999_us": 2490.4,
+     "max_us": 1226202.8
+    },
+    {
+     "requests": 65650,
+     "rps": 21882.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 557.1,
+     "p90_us": 1146.9,
+     "p99_us": 1818.6,
+     "p999_us": 2490.4,
+     "max_us": 1272109.0
+    },
+    {
+     "requests": 65233,
+     "rps": 21743.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 573.4,
+     "p90_us": 1163.3,
+     "p99_us": 1835.0,
+     "p999_us": 2523.1,
+     "max_us": 1249190.8
+    },
+    {
+     "requests": 64752,
+     "rps": 21583.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 573.4,
+     "p90_us": 1163.3,
+     "p99_us": 1818.6,
+     "p999_us": 2457.6,
+     "max_us": 1273307.6
+    },
+    {
+     "requests": 65143,
+     "rps": 21713.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 565.2,
+     "p90_us": 1163.3,
+     "p99_us": 1851.4,
+     "p999_us": 2555.9,
+     "max_us": 1272240.5
+    }
+   ],
+   "plaintext c64": [
+    {
+     "requests": 63543,
+     "rps": 21180.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1802.2,
+     "p90_us": 4030.5,
+     "p99_us": 7077.9,
+     "p999_us": 10879.0,
+     "max_us": 2698910.7
+    },
+    {
+     "requests": 63295,
+     "rps": 21097.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1818.6,
+     "p90_us": 4030.5,
+     "p99_us": 7209.0,
+     "p999_us": 12058.6,
+     "max_us": 2706173.0
+    },
+    {
+     "requests": 63944,
+     "rps": 21314.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1736.7,
+     "p90_us": 3997.7,
+     "p99_us": 6946.8,
+     "p999_us": 11272.2,
+     "max_us": 2744412.6
+    },
+    {
+     "requests": 63539,
+     "rps": 21178.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1753.1,
+     "p90_us": 3768.3,
+     "p99_us": 6357.0,
+     "p999_us": 9830.4,
+     "max_us": 2704426.0
+    },
+    {
+     "requests": 63460,
+     "rps": 21152.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1671.2,
+     "p90_us": 3899.4,
+     "p99_us": 7012.4,
+     "p999_us": 11534.3,
+     "max_us": 2891672.0
+    }
+   ],
+   "plaintext c256": [
+    {
+     "requests": 62606,
+     "rps": 20868.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2457.6,
+     "p90_us": 5570.6,
+     "p99_us": 10092.5,
+     "p999_us": 1241514.0,
+     "max_us": 3518847.4
+    },
+    {
+     "requests": 61829,
+     "rps": 20609.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2818.0,
+     "p90_us": 6619.1,
+     "p99_us": 11927.6,
+     "p999_us": 1442840.6,
+     "max_us": 3497067.8
+    },
+    {
+     "requests": 61104,
+     "rps": 20367.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 3244.0,
+     "p90_us": 7995.4,
+     "p99_us": 14549.0,
+     "p999_us": 1862271.0,
+     "max_us": 3350742.0
+    },
+    {
+     "requests": 61423,
+     "rps": 20473.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 3080.2,
+     "p90_us": 7077.9,
+     "p99_us": 12582.9,
+     "p999_us": 1459617.8,
+     "max_us": 3508757.1
+    },
+    {
+     "requests": 61938,
+     "rps": 20645.6,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2621.4,
+     "p90_us": 5963.8,
+     "p99_us": 10485.8,
+     "p999_us": 1258291.2,
+     "max_us": 3505123.3
+    }
+   ],
+   "json c64": [
+    {
+     "requests": 58147,
+     "rps": 19381.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1753.1,
+     "p90_us": 4030.5,
+     "p99_us": 7077.9,
+     "p999_us": 12058.6,
+     "max_us": 2721336.5
+    },
+    {
+     "requests": 57980,
+     "rps": 19326.3,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1769.5,
+     "p90_us": 4325.4,
+     "p99_us": 7667.7,
+     "p999_us": 12976.1,
+     "max_us": 2886260.3
+    },
+    {
+     "requests": 56731,
+     "rps": 18909.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 2064.4,
+     "p90_us": 4456.4,
+     "p99_us": 7733.2,
+     "p999_us": 13500.4,
+     "max_us": 2700261.4
+    },
+    {
+     "requests": 58051,
+     "rps": 19349.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1654.8,
+     "p90_us": 4325.4,
+     "p99_us": 7733.2,
+     "p999_us": 13762.6,
+     "max_us": 2714686.5
+    },
+    {
+     "requests": 57445,
+     "rps": 19147.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 1654.8,
+     "p90_us": 3670.0,
+     "p99_us": 6357.0,
+     "p999_us": 10485.8,
+     "max_us": 2703981.8
+    }
+   ],
+   "plaintext c64 pipelined x16": [
+    {
+     "requests": 70745,
+     "rps": 23581.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 13107.2,
+     "p90_us": 31719.4,
+     "p99_us": 48234.5,
+     "p999_us": 2751463.4,
+     "max_us": 2771569.3
+    },
+    {
+     "requests": 70607,
+     "rps": 23535.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 11927.6,
+     "p90_us": 34078.7,
+     "p99_us": 1065353.2,
+     "p999_us": 2717909.0,
+     "max_us": 2752955.4
+    },
+    {
+     "requests": 70351,
+     "rps": 23449.9,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 12714.0,
+     "p90_us": 32243.7,
+     "p99_us": 1031798.8,
+     "p999_us": 2751463.4,
+     "max_us": 2752457.4
+    },
+    {
+     "requests": 70690,
+     "rps": 23562.8,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 12320.8,
+     "p90_us": 32505.9,
+     "p99_us": 1048576.0,
+     "p999_us": 2751463.4,
+     "max_us": 2762055.6
+    },
+    {
+     "requests": 70271,
+     "rps": 23423.0,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 0,
+     "p50_us": 11927.6,
+     "p90_us": 31195.1,
+     "p99_us": 1023410.2,
+     "p999_us": 2919235.6,
+     "max_us": 2929737.0
+    }
+   ],
+   "plaintext c16 new connection each": [
+    {
+     "requests": 18653,
+     "rps": 6217.2,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 18653,
+     "p50_us": 942.1,
+     "p90_us": 1114.1,
+     "p99_us": 1343.5,
+     "p999_us": 1006633.0,
+     "max_us": 2672040.3
+    },
+    {
+     "requests": 18476,
+     "rps": 6158.5,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 18476,
+     "p50_us": 958.5,
+     "p90_us": 1114.1,
+     "p99_us": 1359.9,
+     "p999_us": 2015.2,
+     "max_us": 3315299.3
+    },
+    {
+     "requests": 18559,
+     "rps": 6186.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 18560,
+     "p50_us": 950.3,
+     "p90_us": 1130.5,
+     "p99_us": 1359.9,
+     "p999_us": 1031798.8,
+     "max_us": 1861779.1
+    },
+    {
+     "requests": 18334,
+     "rps": 6111.1,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 18334,
+     "p50_us": 958.5,
+     "p90_us": 1130.5,
+     "p99_us": 1376.3,
+     "p999_us": 1031798.8,
+     "max_us": 2721921.1
+    },
+    {
+     "requests": 18234,
+     "rps": 6077.7,
+     "bad_status": 0,
+     "failures": 0,
+     "connects": 18234,
+     "p50_us": 942.1,
+     "p90_us": 1130.5,
+     "p99_us": 1376.3,
+     "p999_us": 1031798.8,
+     "max_us": 2708013.2
+    }
+   ]
+  }
+ },
+ "peak_rss_kib": {
+  "rattle-http": [
+   1032,
+   1024,
+   1028,
+   1012,
+   1040
+  ],
+  "rattle-http v0": [
+   316,
+   312,
+   316,
+   316,
+   312
+  ],
+  "hyper": [
+   6348,
+   6684,
+   6624,
+   6720,
+   6432
+  ],
+  "axum": [
+   7496,
+   7220,
+   7552,
+   7304,
+   7424
+  ],
+  "go net/http": [
+   18772,
+   18596,
+   18636,
+   18544,
+   18584
+  ],
+  "nginx": [
+   19580,
+   19536,
+   19456,
+   19440,
+   19548
+  ],
+  "node http": [
+   111700,
+   111452,
+   111640,
+   112032,
+   113292
+  ],
+  "java httpserver": [
+   395196,
+   398736,
+   398588,
+   498056,
+   398192
+  ],
+  "python http.server": [
+   28096,
+   28464,
+   29332,
+   29084,
+   28272
+  ]
+ }
+}
