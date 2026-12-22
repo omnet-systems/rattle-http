@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Checks what the documents claim against the code and the benchmark reports.
+
+    scripts/check-docs
+
+- Every benchmark table in README.md and docs/ has to match one report in bench/results that its document
+  links to, cell by cell, with the best value of each row in bold and no other. The reports have to match
+  their raw JSON.
+- A document can't quote a superseded report, and the README has to link the newest one.
+- The numbers of tests and of `unsafe` lines have to be the real ones.
+- Links to files and headings in this repository have to lead somewhere.
+
+It can't check prose: read that against the tables.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("bench", str(ROOT / "scripts/bench"))
+bench = importlib.util.module_from_spec(importlib.util.spec_from_loader("bench", loader))
+loader.exec_module(bench)
+
+SCENARIOS = {
+    "plaintext, 1 connection": "plaintext c1",
+    "plaintext, 16 connections": "plaintext c16",
+    "plaintext, 64 connections": "plaintext c64",
+    "plaintext, 256 connections": "plaintext c256",
+    "json, 64 connections": "json c64",
+    "plaintext, 64 connections, pipelined ×16": "plaintext c64 pipelined x16",
+    "plaintext, a new connection each": "plaintext c16 new connection each",
+}
+SERVERS = {"rattle-http": "rattle-http", "nginx": "nginx", "hyper": "hyper", "axum": "axum", "Go": "go net/http",
+           "Node": "node http", "Java": "java httpserver", "Python": "python http.server"}
+problems = []
+
+
+def cells(line):
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def number(cell):
+    return int(cell.strip("*").replace(",", ""))
+
+
+def mismatches(header, rows, report, key):
+    """What differs between a table and one report's rps or p99."""
+    found = []
+    best = max if key == "rps" else min
+    for row in rows:
+        scenario = SCENARIOS.get(row[0])
+        if scenario is None:
+            found.append(f"unknown scenario {row[0]!r}")
+            continue
+        values = [number(cell) for cell in row[1:]]
+        for server, value in zip(header[1:], values):
+            real = bench.median_of(report["results"][SERVERS[server]][scenario], key)
+            if f"{real:,.0f}" != f"{value:,}":
+                found.append(f"{row[0]} / {server}: {value:,} but measured {real:,.0f}")
+        for server, value, cell in zip(header[1:], values, row[1:]):
+            if (value == best(values)) != cell.startswith("**"):
+                found.append(f"{row[0]} / {server}: wrong use of bold")
+    return found
+
+
+def check_tables(path, text):
+    linked = {name: json.loads((ROOT / "bench/results" / f"{name}.json").read_text())
+              for name in re.findall(r"bench/results/([\d-]+)\.md", text)
+              if (ROOT / "bench/results" / f"{name}.json").exists()}
+    for block in re.findall(r"(?:^\|.*\n)+", text, re.M):
+        lines = block.splitlines()
+        header = cells(lines[0])
+        if "rattle-http" not in header or not all(name in SERVERS for name in header[1:]):
+            continue
+        rows = [cells(line) for line in lines[2:]]
+        tries = [(mismatches(header, rows, report, key), name, key) for name, report in linked.items() for key in ("rps", "p99_us")]
+        if not tries:
+            problems.append(f"{path}: a benchmark table, but no link to a report")
+            continue
+        found, name, key = min(tries, key=lambda one: len(one[0]))
+        problems.extend(f"{path}: {problem} ({name}, {key})" for problem in found[:5])
+
+
+def anchors(path):
+    found = set()
+    for title in re.findall(r"^#+ (.*)$", re.sub(r"```.*?```", "", path.read_text(), flags=re.S), re.M):
+        found.add(re.sub(r"[^\w\- ]", "", title.lower()).strip().replace(" ", "-"))
+    return found
+
+
+def check_links(path, text):
+    for target in re.findall(r"\]\(([^)\s]+)\)", re.sub(r"```.*?```", "", text, flags=re.S)):
+        if re.match(r"\w+:", target):
+            continue
+        name, _, anchor = target.partition("#")
+        file = (path.parent / name).resolve() if name else path
+        if not file.exists():
+            problems.append(f"{path.relative_to(ROOT)}: no such file {target}")
+        elif anchor and file.suffix == ".md" and anchor not in anchors(file):
+            problems.append(f"{path.relative_to(ROOT)}: no such heading {target}")
+
+
+def main():
+    documents = [ROOT / "README.md", ROOT / "SECURITY.md", ROOT / "bench/README.md", *sorted((ROOT / "docs").glob("*.md"))]
+    reports = sorted((ROOT / "bench/results").glob("*.md"))
+    superseded = {report.stem for report in reports if "**Superseded.**" in report.read_text()}
+    for report in reports:
+        raw = json.loads(report.with_suffix(".json").read_text())
+        raw["machine"].setdefault("load_after", raw["machine"].get("load_before"))
+        if bench.render(raw).strip() not in report.read_text():
+            problems.append(f"{report.relative_to(ROOT)}: doesn't match its JSON")
+    for path in documents:
+        text = path.read_text()
+        name = path.relative_to(ROOT)
+        check_tables(name, text)
+        check_links(path, text)
+        for old in superseded & set(re.findall(r"bench/results/([\d-]+)", text)):
+            problems.append(f"{name}: links to the superseded report {old}")
+    if reports and reports[-1].stem not in (ROOT / "README.md").read_text():
+        problems.append(f"README.md: doesn't link the newest report, {reports[-1].stem}")
+
+    sources = [*(ROOT / "src").rglob("*.rt"), *(ROOT / "examples").rglob("*.rt")]
+    code = "\n".join(re.sub(r"//.*", "", path.read_text()) for path in sources)
+    unit = len(re.findall(r"#\[test\]", code))
+    sockets = len(re.findall(r"^@test$", (ROOT / "tests/test_server.py").read_text(), re.M))
+    if f"{unit} unit tests through Rattle's harness and {sockets} socket tests" not in (ROOT / "SECURITY.md").read_text():
+        problems.append(f"SECURITY.md: there are {unit} unit tests and {sockets} socket tests")
+    if len(re.findall(r"\bunsafe\b", code)) != 1:
+        problems.append("README.md says that the crate has one `unsafe` line, and it doesn't")
+
+    for problem in problems:
+        print(problem)
+    print(f"check-docs: {len(problems)} problems" if problems else "check-docs: ok")
+    sys.exit(1 if problems else 0)
+
+
+if __name__ == "__main__":
+    main()

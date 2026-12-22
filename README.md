@@ -2,9 +2,18 @@
 
 A strict, fast HTTP/1.1 backend framework written in the Rust dialect of [Rattle](https://github.com/anthropics/rattle) and built by the Rattle compiler, with no dependencies beyond Rattle's standard library.
 
-- **Proved:** Rattle proves the whole server free of undefined behavior, and proves its request parser never panics, whatever bytes a client sends.
-- **Fast:** on 2 CPUs it answers more requests per second than nginx, hyper, axum and Go in every scenario of [our benchmark](#performance), and on 4 in five of seven.
-- **Write-up:** [Proved and fast](docs/PROVED_AND_FAST.md) explains how the code was made both provable and fast.
+- **Proved:** Rattle proves the whole server free of undefined behavior, down to the buffers of its system calls, and proves that its request parser never panics, whatever bytes a client sends.
+- **Fast:** with the servers on 2 CPUs of a laptop, it answers more requests per second than nginx, hyper, axum and Go in all seven scenarios of [our benchmark](#performance). With 4 CPUs it leads in five of the seven.
+- **Small:** no dependencies, one `unsafe` line, which the proof covers, and 1.2 MiB of memory at the peak of the benchmark.
+
+| Requests per second, 2 server CPUs | rattle-http | nginx | hyper | axum | Go |
+|---|---:|---:|---:|---:|---:|
+| plaintext, 1 connection | **117,643** | 114,068 | 115,187 | 105,396 | 71,630 |
+| plaintext, 64 connections | **466,971** | 387,325 | 413,305 | 368,042 | 181,211 |
+| plaintext, 64 connections, pipelined ×16 | **2,250,487** | 473,353 | 557,090 | 24,796 | 199,216 |
+| plaintext, a new connection each | **147,688** | 95,938 | 90,367 | 90,098 | 65,025 |
+
+[Proved and fast](docs/PROVED_AND_FAST.md) explains how, and [Performance](#performance) has the rest, with the cases where it doesn't lead.
 
 ```rust
 #![dialect(Rust)]
@@ -104,6 +113,8 @@ build/server 8080             # prints a write token for the notes API
 ```
 
 The compiler is `$RATTLE_ROOT/build/rattle`, or `RATTLE_COMPILER` if you set it. The first build compiles Rattle's standard library into `build/std/`, and later builds reuse it.
+
+`scripts/check-docs` checks the tables, links and counts in these documents against the benchmark's reports and the code.
 
 In another terminal:
 
