@@ -1,0 +1,17 @@
+"""Rattle HTTP: a strict, fast HTTP/1.1 framework in Rattle's Rust dialect."""
+
+module(
+    name = "omnet_http",
+    version = "0.1.0",
+)
+
+# Rattle isn't in any registry, so this names no version, and the root module, which is yours, says where it is.
+# Overrides count only in the root module, so add these to your MODULE.bazel beside `bazel_dep(name = "omnet_http", ...)`:
+#
+#     bazel_dep(name = "rattle")
+#     local_path_override(module_name = "rattle", path = "/path/to/rattle/rattle")
+#
+# The path is $RATTLE_ROOT, as for scripts/build: the rattle/ folder of a checkout of https://github.com/anthropics/rattle
+# at 3237c1496, with the compiler in its build/rattle. To build this repository itself, pass
+# `--override_module=rattle=$RATTLE_ROOT`, or put it in user.bazelrc.
+bazel_dep(name = "rattle")

@@ -152,6 +152,38 @@ Proving found two edge cases, both fixed: `find_byte` could overflow computing `
 
 What isn't proved: that the parser follows RFC 9112, that the router picks the right handler, and that functions outside the list above never panic; for those, the tests are the evidence. Everything runs on Rattle's trusted base, which [its threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) describes.
 
+## Building with Bazel
+
+The repository is also a Bazel module, `omnet_http`, for Rattle's own rules, which are in the same checkout of Rattle that `scripts/build` uses:
+
+```sh
+bazel build //... --override_module=rattle=$RATTLE_ROOT  # the crate and the example service, proved
+bazel test //... --override_module=rattle=$RATTLE_ROOT   # the unit tests
+```
+
+This checks what `scripts/prove` does, and the unit tests' code as well, and fails where a proof does. `bazel-bin/examples/notes/notes` is the same program as `build/proved-server`, except for the source paths that a panic prints.
+
+To use the framework in your own module, name it there, and say where Rattle is, since only your module can:
+
+```python
+# MODULE.bazel
+bazel_dep(name = "omnet_http", version = "0.1.0")
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "/path/to/rattle/rattle")
+```
+
+```python
+# BUILD.bazel, for a program in src/main.rt
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "hello",
+    deps = ["@omnet_http//:rattle_http", "@rattle//library/std"],
+)
+```
+
+Only the module has another name, because a registry of Rattle libraries already has a `rattle_http`. The crate doesn't, so programs still say `use rattle_http::...`. Bazel looks for `omnet_http` in your registries. To use a clone instead, add `local_path_override(module_name = "omnet_http", path = "/path/to/rattle-http")`.
+
 ## Layout
 
 | Path | Contents |
@@ -164,6 +196,7 @@ What isn't proved: that the parser follows RFC 9112, that the router picks the r
 | [`bench/`](bench) | The load generator, comparison servers and results |
 | [`docs/GUIDE.md`](docs/GUIDE.md) | How to use the framework |
 | [`docs/PROVED_AND_FAST.md`](docs/PROVED_AND_FAST.md) | What is proved, and how the code was made fast |
+| `MODULE.bazel`, `BUILD.bazel` | The build [with Bazel](#building-with-bazel) |
 
 ## Limits
 

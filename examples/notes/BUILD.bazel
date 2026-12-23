@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The example service, built from the proved code as scripts/prove builds build/proved-server.
+rattle_binary(
+    name = "notes",
+    srcs = ["main.rt"],
+    root = "main.rt",
+    o3 = True,
+    profile = "//:bench/pgo/profile.txt",
+    whole_program = True,
+    deps = [
+        "//:rattle_http",
+        "@rattle//library/std",
+    ],
+)
