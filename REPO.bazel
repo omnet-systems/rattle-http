@@ -1,0 +1,3 @@
+"""The folder that holds no package: what scripts/ writes."""
+
+ignore_directories(["build"])

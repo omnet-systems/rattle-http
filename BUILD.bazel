@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# What guides the example service's -O3.
+exports_files(["bench/pgo/profile.txt"])
+
+# The framework: src/, and the proofs/ that a build checks. Others depend on it as @omnet_http//:rattle_http.
+# The target's name is the crate's, which the proofs, the documents and scripts/ all use.
+rattle_library(
+    name = "rattle_http",
+    deps = ["@rattle//library/std"],
+)
+
+# The unit tests that scripts/build runs, proved free of undefined behavior too.
+rattle_test(
+    name = "unit_tests",
+    crate = ":rattle_http",
+)
